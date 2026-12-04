@@ -1,0 +1,41 @@
+# Private secrets & local runtime data (NEVER commit!)
+.env
+.env.*
+!.env.example
+
+# Python virtualenv & caches
+.venv/
+venv/
+.pipcache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Personal database, chat history, facts, style & logs
+data/*.sqlite3*
+data/*.db*
+data/facts.md
+data/style.json
+data/twin.pid
+data/logs/
+data/book_rag_cache.npz
+data/book_rag_meta.json
+data/bge-small-zh/
+wechatauto_logs/
+
+# Personal & generated photos
+photos/real/*
+!photos/real/.gitkeep
+photos/generated/*
+!photos/generated/.gitkeep
+
+# Custom user-uploaded books (keep core 10 books)
+knowledge/books/user_*.md
+knowledge/books/user_*.txt
+
+# Local scratch & IDE
+research/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

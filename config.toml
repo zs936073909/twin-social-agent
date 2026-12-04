@@ -1,0 +1,60 @@
+# Twin 微信 AI 分身配置模板（启动后几乎全部参数均可在桌面控制台可视化实时调整）
+
+[owner]
+name = "我"                       # 你的称呼/代号（可在控制台「我的人格与事实库」中修改）
+city = ""                         # 所在城市（可选，用于语境与按需生图季节氛围校准）
+schedule = "工作日白天忙工作或上课，午休和晚上相对空闲；一般 01:00 后睡觉，08:00 后起床"
+quiet_start = "01:00"             # 免打扰时段：只收不发，攒到起床后再回
+quiet_end = "08:00"
+
+[llm]
+# 默认兼容 OpenAI 协议，推荐启动后直接在控制台「① 模型与中转站」中配置多个供应商/中转站与自动故障转移！
+base_url = "https://api-inference.modelscope.cn/v1"
+model = "Qwen/Qwen3.8-Flash-Next"
+fallback_models = ["Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.5-397B-A17B"]
+api_key_env = "MODELSCOPE_API_TOKEN"
+timeout = 110
+max_attempts = 3
+backoff = [3, 10, 25]
+max_tokens = 4096
+temperature = 0.72
+
+[image]
+enabled = true
+model = "Qwen/Qwen-Image"         # 仅按聊天语境即时生成无人像风景/美食图，优先使用本人真实相册
+max_per_day = 3
+poll_timeout = 150
+min_photos_to_start = 1
+
+[wechat]
+# 热激活开关：true = 打开 WeChat 4.x Qt 无障碍树（UIA 发送更稳）；false = 仅坐标+OCR
+uia_hot_activate = true
+poll_interval = 2.0
+defer_when_user_active_sec = 3.5  # 检测到你正在键鼠操作时自动避让，绝不抢焦点
+
+[rhythm]
+debounce_min = 35                 # 收到消息后自然防抖攒一波再回（秒）
+debounce_max = 150
+debounce_hard_cap = 420           # 对方连发最长等待上限（秒）
+night_factor = 1.8                # 夜间延迟乘数
+typing_cps = 4.2                  # 模拟真人打字速度（字/秒）
+manual_takeover_hours = 6.0       # 检测到你本人亲自回复后自动交由本人接管的小时数
+
+[advisor]
+review_hour = 10                  # 每日全局横向复盘时间
+history_window = 36               # 单人单轮上下文窗口条数（绝对单人隔离）
+max_daily_proactive_global = 6    # 全局跨对象每日主动总能量池上限
+gap_push = 14                     # 推进档最小主动间隔（小时）
+gap_keep = 30                     # 维持档最小主动间隔（小时）
+gap_down = 96                     # 降档最小主动间隔（小时）
+
+[panel]
+host = "127.0.0.1"
+port = 8765
+token = ""
+
+# 无需手写白名单，启动控制台后点击「+ 添加微信好友」默认筛选近 30 天热聊好友一键加入！
+# 如需预置，可按如下格式取消注释：
+# [[contact]]
+# label = "好友微信备注名"
+# background = "认识背景（可选）"

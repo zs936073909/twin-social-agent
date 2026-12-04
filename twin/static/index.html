@@ -1,0 +1,2048 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="winter">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Twin · 微信分身与多线追求工作台</title>
+  <link rel="stylesheet" href="/static/vendor/daisyui.min.css"/>
+  <link rel="stylesheet" href="/static/vendor/bigger-picture.css"/>
+  <script src="/static/vendor/tailwind.min.js"></script>
+  <script src="/static/vendor/bigger-picture.min.js"></script>
+  <script defer src="/static/vendor/alpine.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .thin-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+    .thin-scroll::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.35); border-radius: 99px; }
+    .thin-scroll::-webkit-scrollbar-track { background: transparent; }
+  </style>
+</head>
+<body class="bg-base-200 text-base-content h-screen flex flex-col overflow-hidden" x-data="twinApp()" x-init="init()" x-cloak>
+
+  <!-- 顶栏 -->
+  <header class="navbar bg-base-100 border-b border-base-300 px-4 min-h-14 h-14 shrink-0 z-20 gap-3">
+    <div class="flex items-center gap-2.5">
+      <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-primary to-secondary text-primary-content font-black flex items-center justify-center shadow-sm">T</div>
+      <span class="font-bold text-base tracking-tight">Twin 微信分身</span>
+      <span class="badge badge-sm font-medium" :class="connected ? 'badge-success badge-outline' : 'badge-error'">
+        <span x-text="connected ? ('微信 · ' + (state.self_nickname || '已连接')) : '后台已断开'"></span>
+      </span>
+      <button class="badge badge-sm font-medium cursor-pointer hover:opacity-80 gap-1"
+              :class="state.llm_pool.healthy_chat >= 1 ? 'badge-info badge-outline' : 'badge-error badge-outline'"
+              @click="view='providers'"
+              title="点击管理多供应商与中转站渠道池">
+        <span x-text="state.llm_pool.healthy_chat >= 1 ? ('🟢 模型池 ' + state.llm_pool.healthy_chat + '/' + state.llm_pool.enabled_chat + (state.llm_pool.primary_latency_ms ? (' · ' + state.llm_pool.primary_latency_ms + 'ms') : '')) : '🔴 模型未测通'"></span>
+      </button>
+    </div>
+
+    <div class="hidden xl:flex items-center gap-4 text-xs text-base-content/70 ml-4">
+      <span>管理 <b class="text-base-content" x-text="state.contacts.length"></b> 人</span>
+      <span>消息 <b class="text-base-content" x-text="state.metrics.total_messages"></b></span>
+      <span>本人插手 <b class="text-base-content" x-text="state.metrics.owner_interventions"></b></span>
+      <span>调用 <b class="text-base-content" x-text="state.metrics.llm_calls"></b> (均扛 <b class="text-primary" x-text="state.metrics.avg_decisions_per_call"></b> 项决定)</span>
+    </div>
+
+    <div class="ml-auto flex items-center gap-2.5">
+      <button class="btn btn-sm gap-1.5"
+              :class="!state.readiness.ready ? 'btn-warning' : (state.auto_enabled ? 'btn-success text-success-content' : 'btn-outline')"
+              @click="toggleMasterSwitch()">
+        <span x-show="!state.readiness.ready">🔒 完成三步准入后解锁聊天</span>
+        <span x-show="state.readiness.ready && state.auto_enabled">● 自动值守运行中（点击暂停）</span>
+        <span x-show="state.readiness.ready && !state.auto_enabled">⏸ 自动聊天已暂停（点击开启）</span>
+      </button>
+
+      <label class="label cursor-pointer gap-1.5 py-0 px-2 rounded-lg bg-base-200/70 hover:bg-base-200"
+             title="开启：关闭本窗口 5 秒内自动干净退出后台；关闭：关窗后继续在后台挂机">
+        <input type="checkbox" class="toggle toggle-success toggle-xs"
+               :checked="state.exit_on_window_close"
+               @change="setExitPolicy($event.target.checked)"/>
+        <span class="label-text text-xs font-medium">关窗即退</span>
+      </label>
+
+      <div class="dropdown dropdown-end">
+        <div tabindex="0" role="button" class="btn btn-ghost btn-sm px-2 text-xs">🎨 主题</div>
+        <ul tabindex="0" class="dropdown-content menu p-1.5 shadow-lg bg-base-100 rounded-box w-36 border border-base-300 z-50 text-xs">
+          <li><a @click="setTheme('winter')">❄️ 冬雪浅色</a></li>
+          <li><a @click="setTheme('cupcake')">🧁 暖白轻雅</a></li>
+          <li><a @click="setTheme('night')">🌙 深邃暗夜</a></li>
+          <li><a @click="setTheme('dim')">🌫 柔雾暗灰</a></li>
+        </ul>
+      </div>
+
+      <button class="btn btn-ghost btn-sm text-error hover:bg-error/10" @click="$refs.shutdownModal.showModal()">⏻ 退出</button>
+    </div>
+  </header>
+
+  <div class="flex-1 flex min-h-0">
+    <!-- 左侧引导导航 -->
+    <aside class="w-64 bg-base-100 border-r border-base-300 p-3.5 flex flex-col gap-3 shrink-0 overflow-y-auto thin-scroll">
+      <div class="rounded-xl bg-base-200/80 border border-base-300 p-3">
+        <div class="flex items-center justify-between text-xs font-bold mb-1.5">
+          <span x-text="state.readiness.ready ? '✅ 准入已达标' : '🚀 启动前三步准入'"></span>
+          <span class="badge badge-xs" :class="state.readiness.ready ? 'badge-success' : 'badge-primary'"
+                x-text="((state.readiness.llm_ready?1:0) + (state.readiness.persona_ready?1:0) + (state.readiness.photos_ready?1:0)) + '/3'"></span>
+        </div>
+        <progress class="progress w-full h-2"
+                  :class="state.readiness.ready ? 'progress-success' : 'progress-primary'"
+                  :value="Math.round(((state.readiness.llm_ready?1:0) + (state.readiness.persona_ready?1:0) + (state.readiness.photos_ready?1:0)) * 100 / 3)" max="100"></progress>
+        <ul class="steps steps-vertical text-xs mt-2 -ml-2">
+          <li class="step cursor-pointer !min-h-8" :class="state.readiness.llm_ready ? 'step-success' : 'step-primary'" @click="view='providers'">
+            <span class="text-left" x-text="'模型测通 (' + (state.readiness.llm_healthy_count||0) + '个可用)'"></span>
+          </li>
+          <li class="step cursor-pointer !min-h-8" :class="state.readiness.persona_ready ? 'step-success' : (state.readiness.llm_ready ? 'step-primary' : '')" @click="view='persona'">
+            <span class="text-left">填写我的人格画像</span>
+          </li>
+          <li class="step cursor-pointer !min-h-8" :class="state.readiness.photos_ready ? 'step-success' : (state.readiness.persona_ready ? 'step-primary' : '')" @click="view='photos'">
+            <span class="text-left" x-text="'真实照片(' + state.readiness.real_photo_count + '张) / 即时生图'"></span>
+          </li>
+          <li class="step cursor-pointer !min-h-8" :class="state.readiness.ready ? 'step-success' : ''" @click="view='chat'">
+            <span class="text-left" x-text="state.readiness.ready ? '解锁多线自动追求' : '锁定中（先完成前三步）'"></span>
+          </li>
+        </ul>
+      </div>
+
+      <ul class="menu menu-sm p-0 gap-1 font-medium">
+        <li>
+          <a :class="{'active': view==='providers'}" @click="view='providers'" class="justify-between py-2.5">
+            <span>① 模型与中转站</span>
+            <span class="badge badge-xs" :class="state.readiness.llm_ready ? 'badge-success' : 'badge-error'"
+                  x-text="state.readiness.llm_ready ? (state.readiness.llm_healthy_count + '通') : '待测通'"></span>
+          </a>
+        </li>
+        <li>
+          <a :class="{'active': view==='persona'}" @click="view='persona'" class="justify-between py-2.5">
+            <span>② 我的人格与事实库</span>
+            <span class="badge badge-xs" :class="state.readiness.persona_ready ? 'badge-success' : 'badge-warning'"
+                  x-text="state.readiness.persona_ready ? '就绪' : '必填'"></span>
+          </a>
+        </li>
+        <li>
+          <a :class="{'active': view==='photos'}" @click="view='photos'" class="justify-between py-2.5">
+            <span>③ 真实照片与即时生图</span>
+            <span class="badge badge-xs" :class="state.readiness.photos_ready ? 'badge-success' : 'badge-warning'"
+                  x-text="state.readiness.photos_ready ? (state.readiness.real_photo_count + '张') : '待配'"></span>
+          </a>
+        </li>
+        <li>
+          <a :class="{'active': view==='chat'}" @click="view='chat'" class="justify-between py-2.5">
+            <span>④ 多线聊天工作台</span>
+            <span class="badge badge-xs" :class="state.readiness.ready ? 'badge-primary' : 'badge-error'"
+                  x-text="state.readiness.ready ? (state.contacts.length + '人') : '锁定'"></span>
+          </a>
+        </li>
+        <li>
+          <a :class="{'active': view==='strategy'}" @click="view='strategy'" class="justify-between py-2.5">
+            <span>📊 高维战略总览</span>
+            <span class="badge badge-xs badge-secondary badge-outline">S~D评级</span>
+          </a>
+        </li>
+        <div class="divider my-1 text-[11px] opacity-60">演练 · 书库 · MCP</div>
+        <li>
+          <a :class="{'active': view==='rehearse'}" @click="view='rehearse'" class="justify-between py-2.5">
+            <span>🧪 聊天能力演练沙盒</span>
+            <span class="badge badge-xs badge-ghost">试跑</span>
+          </a>
+        </li>
+        <li>
+          <a :class="{'active': view==='books'}" @click="view='books'" class="justify-between py-2.5">
+            <span>📖 AI 底层理论书库</span>
+            <span class="badge badge-xs badge-ghost" x-text="(state.kb_summary.books_count||0) + '部'"></span>
+          </a>
+        </li>
+        <li>
+          <a :class="{'active': view==='mcp'}" @click="view='mcp'" class="justify-between py-2.5">
+            <span>⚡ Agent MCP (方案B)</span>
+            <span class="badge badge-xs badge-success badge-outline">零API</span>
+          </a>
+        </li>
+      </ul>
+
+      <div class="mt-auto text-[11px] text-base-content/55 px-2 pt-2 border-t border-base-300 space-y-0.5">
+        <div>理论脑：<b x-text="(state.kb_summary.books_count||0) + ' 部书 · ' + (state.kb_summary.chunks_count||0) + ' 语义段'"></b></div>
+        <div class="truncate" x-text="state.kb_backend"></div>
+      </div>
+    </aside>
+
+    <!-- 主内容区 -->
+    <main class="flex-1 overflow-y-auto thin-scroll p-5 min-w-0">
+
+      <!-- ================= VIEW 0: 模型与中转站路由池（方案 A 高可用核心） ================= -->
+      <section x-show="view==='providers'" class="max-w-5xl mx-auto space-y-5">
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 class="card-title text-lg">① 模型供应商与中转站路由池（方案 A 专属高可用引擎）</h2>
+                <p class="text-xs text-base-content/65 mt-0.5">
+                  内置中转站级多渠道调度：可同时接入魔搭、DeepSeek、硅基流动、OpenRouter、本地 Ollama 或任意 New API / One API 中转站。遇到 401/402/429/超时自动熔断冷却并毫秒级切下一个备用模型；每条渠道必须通过真实对话探针才算真正接通（杜绝假 200）。
+                </p>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button class="btn btn-outline btn-sm" @click="probeAllProviders()" :disabled="busyProbeAll">
+                  <span x-show="busyProbeAll" class="loading loading-spinner loading-xs"></span>
+                  <span>🩺 一键全量真连通检测</span>
+                </button>
+                <button class="btn btn-primary btn-sm" @click="openProviderModal(null, 'chat')">+ 新增供应商 / 中转站</button>
+              </div>
+            </div>
+
+            <!-- 路由策略控制条 -->
+            <div class="rounded-xl bg-base-200/70 border border-base-300 p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="font-bold">路由策略：</span>
+                <div class="join">
+                  <button class="btn btn-xs join-item"
+                          :class="state.llm_pool.routing.strategy==='priority' ? 'btn-primary' : 'btn-ghost bg-base-100'"
+                          @click="saveRouting('priority', state.llm_pool.routing.auto_probe_failed)">🎯 优先级顺次兜底(推荐)</button>
+                  <button class="btn btn-xs join-item"
+                          :class="state.llm_pool.routing.strategy==='round_robin' ? 'btn-primary' : 'btn-ghost bg-base-100'"
+                          @click="saveRouting('round_robin', state.llm_pool.routing.auto_probe_failed)">🔄 轮询分摊免费额度</button>
+                  <button class="btn btn-xs join-item"
+                          :class="state.llm_pool.routing.strategy==='fastest' ? 'btn-primary' : 'btn-ghost bg-base-100'"
+                          @click="saveRouting('fastest', state.llm_pool.routing.auto_probe_failed)">⚡ 最低延迟优先</button>
+                </div>
+              </div>
+              <label class="label cursor-pointer gap-2 py-0" title="仅对冷却到期的故障渠道做退避恢复探测，绝不对健康渠道烧钱">
+                <input type="checkbox" class="toggle toggle-primary toggle-xs"
+                       :checked="state.llm_pool.routing.auto_probe_failed"
+                       @change="saveRouting(state.llm_pool.routing.strategy, $event.target.checked)"/>
+                <span class="label-text text-xs">故障渠道冷却到期后自动半开自愈</span>
+              </label>
+            </div>
+
+            <!-- 对话模型池 -->
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between">
+                <h3 class="font-bold text-sm">💬 对话大脑渠道池（按顺序自动故障转移，共 <span x-text="chatProviders.length"></span> 条 · 已真测通 <span class="text-success" x-text="state.llm_pool.healthy_chat"></span> 条）</h3>
+                <span class="text-[11px] opacity-60">方案 B (MCP) 直接吃宿主 Agent 自己的模型，无需在此配 Key</span>
+              </div>
+
+              <div x-show="chatProviders.length === 0" class="alert alert-warning text-xs">
+                尚未配置任何对话模型渠道，请点击右上角「+ 新增供应商 / 中转站」接入。
+              </div>
+
+              <div class="space-y-2">
+                <template x-for="(p, idx) in chatProviders" :key="p.id">
+                  <div class="rounded-xl border p-3.5 transition-all"
+                       :class="!p.enabled ? 'border-base-300 bg-base-200/50 opacity-65' : (p.status==='healthy' ? 'border-success/40 bg-base-100' : (p.status==='unhealthy' ? 'border-error/40 bg-error/5' : 'border-base-300 bg-base-100'))">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="badge badge-neutral badge-sm font-mono" x-text="'#' + (idx + 1)"></span>
+                        <span class="font-bold text-sm truncate" x-text="p.name"></span>
+                        <span class="badge badge-xs" :class="providerStatusBadge(p)" x-text="providerStatusText(p)"></span>
+                        <span class="badge badge-xs badge-ghost" x-show="p.json_ok">JSON✓</span>
+                      </div>
+                      <div class="flex items-center gap-1.5">
+                        <button class="btn btn-ghost btn-xs px-1.5" :disabled="idx===0" @click="moveProvider('chat', idx, -1)" title="提高优先级">↑</button>
+                        <button class="btn btn-ghost btn-xs px-1.5" :disabled="idx===chatProviders.length-1" @click="moveProvider('chat', idx, 1)" title="降低优先级">↓</button>
+                        <input type="checkbox" class="toggle toggle-success toggle-xs" :checked="p.enabled" @change="toggleProvider(p.id, $event.target.checked)" title="启用/禁用此渠道"/>
+                        <button class="btn btn-outline btn-xs" @click="probeOneProvider(p.id)" :disabled="busyProbeId===p.id">
+                          <span x-show="busyProbeId===p.id" class="loading loading-spinner loading-xs"></span>
+                          <span>🩺 测连</span>
+                        </button>
+                        <button class="btn btn-ghost btn-xs" @click="openProviderModal(p, 'chat')">编辑</button>
+                        <button class="btn btn-ghost btn-xs text-error" @click="deleteProvider(p.id)">删</button>
+                      </div>
+                    </div>
+
+                    <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-base-content/70">
+                      <span>模型：<code class="font-semibold text-base-content" x-text="p.model"></code></span>
+                      <span class="truncate max-w-xs">地址：<code x-text="p.base_url"></code></span>
+                      <span>Key：<code x-text="p.api_key_masked || (p.preset==='ollama'?'免密钥':'未填写')"></code></span>
+                      <span>统计：成功 <b class="text-success" x-text="p.success_count||0"></b> / 失败 <b class="text-error" x-text="p.fail_count||0"></b></span>
+                    </div>
+
+                    <div x-show="p.last_error" class="mt-2 text-xs text-error bg-error/10 rounded-lg px-2.5 py-1.5" x-text="'诊断：' + p.last_error"></div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <!-- 即时生图渠道池 -->
+            <div class="pt-3 border-t border-base-200 space-y-2.5">
+              <div class="flex items-center justify-between">
+                <h3 class="font-bold text-sm">🎨 即时按需生图渠道池（可选 · 仅聊天需要风景/美食照时现场触发）</h3>
+                <button class="btn btn-outline btn-xs" @click="openProviderModal(null, 'image')">+ 新增生图渠道</button>
+              </div>
+              <div class="space-y-2">
+                <template x-for="p in imageProviders" :key="p.id">
+                  <div class="rounded-xl border border-base-300 bg-base-100 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="flex items-center gap-2">
+                        <span class="font-bold" x-text="p.name"></span>
+                        <span class="badge badge-xs" :class="providerStatusBadge(p)" x-text="providerStatusText(p)"></span>
+                      </div>
+                      <div class="text-[11px] opacity-65">
+                        <code x-text="p.model"></code> · <code x-text="p.base_url"></code> · Key: <code x-text="p.api_key_masked || '未填'"></code>
+                      </div>
+                      <div x-show="p.last_error" class="text-[11px] text-error" x-text="p.last_error"></div>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <input type="checkbox" class="toggle toggle-success toggle-xs" :checked="p.enabled" @change="toggleProvider(p.id, $event.target.checked)"/>
+                      <button class="btn btn-outline btn-xs" @click="probeOneProvider(p.id)" :disabled="busyProbeId===p.id">🩺 鉴权</button>
+                      <button class="btn btn-ghost btn-xs" @click="openProviderModal(p, 'image')">编辑</button>
+                      <button class="btn btn-ghost btn-xs text-error" @click="deleteProvider(p.id)">删</button>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <div class="card-actions justify-end pt-2" x-show="state.readiness.llm_ready">
+              <button class="btn btn-primary btn-sm" @click="view = state.readiness.persona_ready ? (state.readiness.photos_ready ? 'chat' : 'photos') : 'persona'">
+                模型已就绪，前往下一步 →
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 1: 我的人格画像 ================= -->
+      <section x-show="view==='persona'" class="max-w-4xl mx-auto space-y-5">
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="card-title text-lg">① 填写「我是谁」—— 全线程统一的人格与现实条件</h2>
+                <p class="text-xs text-base-content/60 mt-0.5">AI 不仅用这里的话术风格替你说话，还会在添加女生时用你的真实条件校验关系预期。</p>
+              </div>
+              <button class="btn btn-sm btn-outline" @click="rescanStyle()" :disabled="busyStyle">
+                <span x-show="busyStyle" class="loading loading-spinner loading-xs"></span>
+                <span>🔍 重扫微信语言指纹</span>
+              </button>
+            </div>
+
+            <div class="stats stats-vertical lg:stats-horizontal shadow-none bg-base-200/70 border border-base-300 w-full">
+              <div class="stat py-3 px-4">
+                <div class="stat-title text-xs">真实单句中位字数</div>
+                <div class="stat-value text-xl text-primary" x-text="(state.style.median_len || 6) + ' 字'"></div>
+                <div class="stat-desc text-[11px]" x-text="'85%分位 ' + (state.style.p85_len || 14) + ' 字'"></div>
+              </div>
+              <div class="stat py-3 px-4">
+                <div class="stat-title text-xs">句末句号率</div>
+                <div class="stat-value text-xl" x-text="((state.style.period_end_ratio || 0.02)*100).toFixed(1) + '%'"></div>
+                <div class="stat-desc text-[11px]">自动贴合你的标点习惯</div>
+              </div>
+              <div class="stat py-3 px-4">
+                <div class="stat-title text-xs">常用口头禅</div>
+                <div class="stat-value text-base font-bold truncate" x-text="(state.style.top_fillers || []).join(' · ') || '哈哈 · 居然'"></div>
+                <div class="stat-desc text-[11px]">自动提取自私聊历史</div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+              <label class="form-control">
+                <div class="label py-1"><span class="label-text font-semibold text-xs"><span class="text-error">*</span> 我的称呼 / 昵称</span></div>
+                <input type="text" class="input input-bordered input-sm" x-model="ownerForm.nickname" placeholder="如：阿泽 / 小林"/>
+              </label>
+              <label class="form-control">
+                <div class="label py-1"><span class="label-text font-semibold text-xs"><span class="text-error">*</span> 所在城市</span></div>
+                <input type="text" class="input input-bordered input-sm" x-model="ownerForm.city" placeholder="如：深圳 / 上海 / 杭州"/>
+              </label>
+              <label class="form-control">
+                <div class="label py-1"><span class="label-text font-semibold text-xs"><span class="text-error">*</span> 职业与现实状态</span></div>
+                <input type="text" class="input input-bordered input-sm" x-model="ownerForm.occupation" placeholder="如：互联网研发 / 金融从业 / 在读研究生"/>
+              </label>
+            </div>
+
+            <label class="form-control">
+              <div class="label py-1"><span class="label-text font-semibold text-xs"><span class="text-error">*</span> 性格底色与聊天习惯</span></div>
+              <input type="text" class="input input-bordered input-sm" x-model="ownerForm.personality"/>
+              <div class="flex flex-wrap gap-1.5 mt-2">
+                <button type="button" class="badge badge-outline badge-sm hover:badge-primary cursor-pointer py-2.5"
+                        @click="ownerForm.personality='说话极简短促，带点冷幽默，一句话能说完绝不啰嗦，不油腻不讨好'">极简冷幽默·不发小作文</button>
+                <button type="button" class="badge badge-outline badge-sm hover:badge-primary cursor-pointer py-2.5"
+                        @click="ownerForm.personality='温和松弛有分寸，能接住对方情绪但不当爹说教，忙的时候回复干脆'">温和松弛·接情绪不说教</button>
+                <button type="button" class="badge badge-outline badge-sm hover:badge-primary cursor-pointer py-2.5"
+                        @click="ownerForm.personality='务实直接偏理性，聊专业和兴趣有干货，平时简洁收尾不废话'">务实理性·干脆利落</button>
+              </div>
+            </label>
+
+            <label class="form-control">
+              <div class="label py-1"><span class="label-text font-semibold text-xs"><span class="text-error">*</span> 日常兴趣与生活主线</span></div>
+              <input type="text" class="input input-bordered input-sm" x-model="ownerForm.hobbies"/>
+              <div class="flex flex-wrap gap-1.5 mt-2">
+                <template x-for="tag in ['关注基金与黄金','夜跑健身','咖啡探店','自己做家常菜','看展摄影','游戏数码']" :key="tag">
+                  <button type="button" class="badge badge-ghost badge-sm hover:badge-primary cursor-pointer py-2.5"
+                          @click="appendHobby(tag)" x-text="'+ ' + tag"></button>
+                </template>
+              </div>
+            </label>
+
+            <label class="form-control">
+              <div class="label py-1"><span class="label-text font-semibold text-xs">作息节奏</span></div>
+              <input type="text" class="input input-bordered input-sm" x-model="ownerForm.schedule"/>
+            </label>
+
+            <div class="card-actions justify-end pt-2">
+              <button class="btn btn-primary" @click="saveOwnerPersona(true)">保存人格画像，下一步：照片与即时生图配置 →</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-3">
+            <h3 class="card-title text-base">📒 个人真实经历事实库（防止编造，问过你一次永久记住）</h3>
+            <div class="join w-full">
+              <input type="text" class="input input-bordered input-sm join-item flex-1"
+                     x-model="newFactText" @keydown.enter="addFact()"
+                     placeholder="例如：本科在武汉读的 / 平时自己开车通勤 / 喜欢吃辣"/>
+              <button class="btn btn-primary btn-sm join-item" @click="addFact()">写入事实库</button>
+            </div>
+            <div class="divide-y divide-base-200">
+              <template x-for="f in state.facts" :key="f">
+                <div class="flex items-center justify-between py-2 text-sm">
+                  <span x-text="'• ' + f"></span>
+                  <button class="btn btn-ghost btn-xs text-error" @click="deleteFact(f)">删除</button>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 2: 逐张独立标注的真实相册 + 聊天即时按需生图策略 ================= -->
+      <section x-show="view==='photos'" class="max-w-5xl mx-auto space-y-5">
+        <!-- 本人真实照片：一次多选 -> 逐张动态展开独立预览与标签卡片 -->
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="card-title text-lg">② 提交本人真实照片（上传几张，就逐张标明几张）</h2>
+                <p class="text-xs text-base-content/65 mt-0.5">
+                  聊天时<b>永远优先发你上传的真实生活照</b>（每张对同一女生绝不重发）。不提前预生任何冗余 AI 图片！
+                </p>
+              </div>
+              <div class="flex gap-2">
+                <button class="btn btn-success btn-sm" x-show="state.readiness.ready" @click="unlockAndGoChat()">
+                  🎉 准入已达标！解锁并进入聊天工作台 →
+                </button>
+                <button class="btn btn-outline btn-sm" x-show="!state.readiness.persona_ready" @click="view='persona'">
+                  ← 先回第①步填完人格
+                </button>
+              </div>
+            </div>
+
+            <!-- 拖拽/多选区 -->
+            <div class="border-2 border-dashed rounded-xl p-6 text-center cursor-pointer transition-colors"
+                 :class="dragOver ? 'border-primary bg-primary/10' : 'border-base-300 bg-base-200/50 hover:border-primary'"
+                 @click="$refs.photoPicker.click()"
+                 @dragover.prevent="dragOver=true"
+                 @dragleave="dragOver=false"
+                 @drop.prevent="dragOver=false; stageFiles($event.dataTransfer.files)">
+              <input type="file" x-ref="photoPicker" accept="image/*" multiple class="hidden" @change="stageFiles($event.target.files); $event.target.value=''"/>
+              <div class="font-bold text-primary">📤 一次选择或拖入 1 张或多张手机日常照</div>
+              <div class="text-xs text-base-content/60 mt-1">选 1 张展开 1 个标签卡，选 5 张展开 5 个独立标签卡，每张清清楚楚标明是什么图</div>
+            </div>
+
+            <!-- 逐张独立标注工作区（程序艺术：N张图 -> N张独立预览+独立分类+独立时段+独立说明） -->
+            <div x-show="stagedPhotos.length > 0" class="rounded-xl bg-base-200/70 p-4 border border-primary/40 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-sm font-bold">
+                  待入库照片：共 <span class="text-primary" x-text="stagedPhotos.length"></span> 张（请逐张确认或写明每张是什么图）
+                </div>
+                <div class="flex gap-2">
+                  <button class="btn btn-ghost btn-xs" @click="clearStaged()">全部清空</button>
+                  <button class="btn btn-primary btn-sm" @click="uploadAllStaged()" :disabled="busyUpload">
+                    <span x-show="busyUpload" class="loading loading-spinner loading-xs"></span>
+                    <span x-text="'✅ 确认将这 ' + stagedPhotos.length + ' 张独立标注的照片入库'"></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                <template x-for="(item, idx) in stagedPhotos" :key="item.id">
+                  <div class="card card-compact bg-base-100 border border-base-300 shadow-sm overflow-hidden">
+                    <figure class="relative h-36 bg-base-300">
+                      <img :src="item.previewUrl" class="w-full h-full object-cover"/>
+                      <span class="badge badge-neutral badge-xs absolute top-2 left-2" x-text="'第 ' + (idx+1) + ' 张'"></span>
+                      <button class="btn btn-circle btn-xs btn-error absolute top-2 right-2" @click="removeStaged(item.id)">✕</button>
+                    </figure>
+                    <div class="card-body p-3 gap-2">
+                      <input type="text" class="input input-bordered input-xs font-medium"
+                             x-model="item.caption" placeholder="标明这张是什么图（如：周五晚吃的红烧牛肉面）"/>
+                      <div class="grid grid-cols-2 gap-1.5">
+                        <select class="select select-bordered select-xs" x-model="item.category">
+                          <option value="food">🍜 美食吃喝</option>
+                          <option value="scenery">🌆 通勤风景</option>
+                          <option value="hobby">🎸 桌面/兴趣</option>
+                          <option value="funny">😂 槽点切片</option>
+                        </select>
+                        <select class="select select-bordered select-xs" x-model="item.time_fit">
+                          <option value="any">全天可用</option>
+                          <option value="day">仅白天发</option>
+                          <option value="night">仅夜晚发</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 不提前生图！只登记「聊天中按此刻语境即时 AI 补图」的真实生活偏好 -->
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="card-title text-base">✨ 聊天时按需即时 AI 补图策略（绝不提前预生冗余图片）</h3>
+                <p class="text-xs text-base-content/65 mt-0.5">
+                  若你的真实照片暂时不多，或在聊天中刚好聊到相册里没有的吃喝/天气风景，系统会在<b>那一刻结合对话语境与下方偏好现场即时生成 1 张</b>（严禁人像自拍）。
+                </p>
+              </div>
+              <label class="label cursor-pointer gap-2">
+                <span class="label-text text-xs font-semibold">聊天中允许即时 AI 补图</span>
+                <input type="checkbox" class="toggle toggle-primary toggle-sm" x-model="photoPolicyForm.allow_on_demand_ai"/>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5" :class="{'opacity-50 pointer-events-none': !photoPolicyForm.allow_on_demand_ai}">
+              <label class="form-control">
+                <div class="label py-1"><span class="label-text text-xs font-semibold">平时常吃的饮食风格</span></div>
+                <input type="text" class="input input-bordered input-sm" x-model="photoPolicyForm.food_pref" placeholder="如：牛肉面、冰美式、家常小炒"/>
+              </label>
+              <label class="form-control">
+                <div class="label py-1"><span class="label-text text-xs font-semibold">日常通勤/散步街景风格</span></div>
+                <input type="text" class="input input-bordered input-sm" x-model="photoPolicyForm.scene_pref" placeholder="如：傍晚晚霞、南方绿树街角、雨天车窗"/>
+              </label>
+              <label class="form-control">
+                <div class="label py-1"><span class="label-text text-xs font-semibold">手机实拍质感偏好</span></div>
+                <input type="text" class="input input-bordered input-sm" x-model="photoPolicyForm.vibe_pref" placeholder="如：第一视角随手拍自然光无滤镜"/>
+              </label>
+            </div>
+
+            <div class="flex justify-end">
+              <button class="btn btn-primary btn-sm" @click="savePhotoPolicy()">💾 保存即时生图偏好（无需提前生图）</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 已入库相册画廊 (bigger-picture 缩放灯箱) -->
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6">
+            <h3 class="card-title text-base mb-2">
+              <span>📸 已入库真实相册 (<span x-text="state.real_catalog.length"></span> 张)</span>
+              <span class="text-xs font-normal text-base-content/60">点击任意图片可进入 bigger-picture 缩放灯箱</span>
+            </h3>
+            <div x-show="state.real_catalog.length === 0" class="text-center py-8 text-xs text-base-content/50">
+              当前还没有上传本人真图 —— 建议上传几张日常随手拍，或者直接保存上方「即时生图偏好」即可解锁聊天。
+            </div>
+            <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+              <template x-for="(p, idx) in state.real_catalog" :key="p.path">
+                <div class="card card-compact bg-base-200/60 border border-base-300 overflow-hidden group">
+                  <figure class="relative h-36 bg-base-300 cursor-zoom-in overflow-hidden" @click="openLightbox(idx)">
+                    <img :src="'/api/photo/raw?path=' + encodeURIComponent(p.path)" :alt="p.caption"
+                         class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" loading="lazy"/>
+                    <span class="badge badge-xs absolute top-2 left-2 shadow"
+                          :class="p.source==='ai_fill' ? 'badge-primary' : 'badge-success'"
+                          x-text="p.source==='ai_fill' ? '即时生成' : '本人真图'"></span>
+                  </figure>
+                  <div class="card-body p-2.5 gap-1">
+                    <div class="font-semibold text-xs truncate" :title="p.caption" x-text="p.caption"></div>
+                    <div class="flex items-center justify-between text-[11px] text-base-content/60">
+                      <span x-text="catLabel(p.category) + ' · 已发' + p.sent_count + '人'"></span>
+                      <button class="btn btn-ghost btn-xs text-error px-1" @click="deletePhoto(p.path)">删</button>
+                    </div>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 3: 多线聊天与追求漏斗工作台 ================= -->
+      <section x-show="view==='chat'" class="h-full flex flex-col gap-3">
+        <div x-show="!state.readiness.ready" class="alert alert-warning shadow-sm py-2.5 shrink-0">
+          <div class="text-xs">
+            <b>🔒 聊天发送已锁定：</b>
+            <span x-text="state.readiness.missing.join('；')"></span>
+          </div>
+          <button class="btn btn-sm btn-neutral" @click="view = !state.readiness.llm_ready ? 'providers' : (!state.readiness.persona_ready ? 'persona' : 'photos')">立即去完成 →</button>
+        </div>
+
+        <div class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">
+          <!-- 左：待拍板提醒 + 多线追求漏斗列表 -->
+          <div class="lg:col-span-3 flex flex-col gap-3 min-h-0">
+            <div x-show="state.alerts.length > 0" class="card bg-warning/10 border border-warning/40 shadow-sm shrink-0 max-h-60 overflow-y-auto thin-scroll">
+              <div class="card-body p-3 gap-2">
+                <div class="font-bold text-xs flex items-center justify-between">
+                  <span>⚡ 仅需你拍板的底线提醒</span>
+                  <span class="badge badge-warning badge-xs" x-text="state.alerts.length"></span>
+                </div>
+                <template x-for="a in state.alerts" :key="a.id">
+                  <div class="bg-base-100 rounded-lg p-2.5 border border-base-300 text-xs space-y-1.5">
+                    <div class="font-bold" x-text="'[' + a.label + '] ' + a.kind"></div>
+                    <div class="text-base-content/80" x-text="a.summary"></div>
+                    <template x-if="a.kind==='missing_fact'">
+                      <div class="join w-full">
+                        <input type="text" class="input input-bordered input-xs join-item flex-1" :id="'fa_'+a.id" placeholder="填真实经历自动回"/>
+                        <button class="btn btn-primary btn-xs join-item" @click="solveFactAlert(a.id)">补库并回</button>
+                      </div>
+                    </template>
+                    <template x-if="a.kind!=='missing_fact'">
+                      <div class="space-y-1.5">
+                        <input x-show="a.draft_reply" type="text" class="input input-bordered input-xs w-full" :id="'dr_'+a.id" :value="a.draft_reply"/>
+                        <div class="flex gap-1.5">
+                          <button x-show="a.draft_reply" class="btn btn-primary btn-xs" @click="sendAlertDraft(a.id)">确认发出</button>
+                          <button class="btn btn-ghost btn-xs" @click="dismissAlert(a.id)">我已处理</button>
+                        </div>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <div class="card bg-base-100 border border-base-300 shadow-sm flex-1 flex flex-col min-h-0">
+              <div class="p-3.5 border-b border-base-200 flex items-center justify-between">
+                <span class="font-bold text-sm">多线推进列表</span>
+                <button class="btn btn-primary btn-xs" @click="openAddContact()">+ 添加微信好友</button>
+              </div>
+              <div class="flex-1 overflow-y-auto thin-scroll p-2.5 space-y-2">
+                <div x-show="state.contacts.length === 0" class="text-center text-xs text-base-content/50 py-8">
+                  点右上角「+ 添加微信好友」全量搜索微信通讯录并建档
+                </div>
+                <template x-for="c in sortedContacts" :key="c.wxid">
+                  <div class="rounded-xl p-3 border cursor-pointer transition-all"
+                       :class="curWxid===c.wxid ? 'border-primary bg-primary/10' : 'border-base-300 bg-base-100 hover:bg-base-200/60'"
+                       @click="selectContact(c.wxid)">
+                    <div class="flex items-center justify-between gap-1">
+                      <span class="font-bold text-sm truncate" x-text="c.label + (state.inflight.includes(c.wxid)?' ⏳':'')"></span>
+                      <span class="badge badge-xs" :class="stageBadge(c.pursuit_stage)" x-text="stageLabel(c.pursuit_stage)"></span>
+                    </div>
+                    <!-- 热度分进度条 -->
+                    <div class="flex items-center gap-2 mt-1.5">
+                      <span class="text-[10px] opacity-60">热度</span>
+                      <progress class="progress progress-primary h-1.5 flex-1" :value="c.heat_score||50" max="100"></progress>
+                      <span class="text-[11px] font-bold" x-text="c.heat_score||50"></span>
+                    </div>
+                    <div class="flex items-center justify-between text-[11px] text-base-content/60 mt-1">
+                      <span x-text="'周主动 ' + c.proactive_sent_7d + '/' + c.weekly_proactive_max"></span>
+                      <span x-show="(c.open_loops||[]).filter(x=>!x.done).length > 0" class="text-primary font-semibold"
+                            x-text="'📌 ' + (c.open_loops||[]).filter(x=>!x.done).length + ' 个待跟进开环'"></span>
+                    </div>
+                    <template x-if="state.pending[c.wxid]">
+                      <div class="mt-2 flex items-center justify-between text-[11px] text-warning font-medium">
+                        <span x-text="'⏳ 攒 ' + state.pending[c.wxid].count + ' 条 (' + Math.max(0,Math.round(state.pending[c.wxid].due_in)) + 's)'"></span>
+                        <button class="btn btn-xs btn-warning" @click.stop="flushContact(c.wxid)">立即回</button>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <!-- 中：对话气泡流 -->
+          <div class="lg:col-span-5 card bg-base-100 border border-base-300 shadow-sm flex flex-col min-h-0">
+            <div class="p-3.5 border-b border-base-200 flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-bold text-sm truncate flex items-center gap-1.5">
+                  <span x-text="activeContact ? activeContact.label : '请选择左侧好友'"></span>
+                  <span x-show="activeContact" class="badge badge-xs" :class="stageBadge(activeContact?.pursuit_stage)" x-text="stageLabel(activeContact?.pursuit_stage)"></span>
+                </div>
+                <div class="text-[11px] text-base-content/60 truncate mt-0.5"
+                     x-text="activeContact ? (activeContact.expectation_adopted ? ('推进预期：' + activeContact.goal_expectation) : '策略状态：按现实互动节奏自动校准') : '单人记忆绝对隔离 · 极简短句'"></div>
+              </div>
+              <div class="flex gap-1.5" x-show="activeContact">
+                <button class="btn btn-xs" :class="isContactPaused ? 'btn-success' : 'btn-outline'"
+                        @click="toggleTakeover(curWxid, !isContactPaused)"
+                        x-text="isContactPaused ? '▶ 恢复自动' : '✋ 我来接管'"></button>
+                <button class="btn btn-primary btn-xs"
+                        :disabled="!state.readiness.ready || state.inflight.includes(curWxid)"
+                        @click="sendProactive(curWxid)">
+                  <span x-show="state.inflight.includes(curWxid)" class="loading loading-spinner loading-xs"></span>
+                  <span x-text="state.inflight.includes(curWxid) ? '发送中...' : '✨ 主动发1句'"></span>
+                </button>
+              </div>
+            </div>
+
+            <div class="flex-1 overflow-y-auto thin-scroll p-4 bg-base-200/40 space-y-2" x-ref="chatScroll">
+              <template x-for="m in state.thread" :key="m.id">
+                <div class="chat" :class="m.direction==='in' ? 'chat-start' : 'chat-end'">
+                  <div class="chat-header text-[11px] opacity-60 mb-0.5">
+                    <span x-text="m.direction==='in' ? (activeContact?.label||'对方') : (m.direction==='out_twin' ? '🤖 分身(我)' : '👤 本人')"></span>
+                    <time class="ml-1" x-text="fmtTime(m.created_at)"></time>
+                  </div>
+                  <div class="chat-bubble text-sm min-h-0 py-2 px-3.5"
+                       :class="m.direction==='in' ? 'bg-base-100 text-base-content border border-base-300' : (m.direction==='out_twin' ? 'chat-bubble-primary' : 'chat-bubble-success')"
+                       x-text="m.content"></div>
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <!-- 右：专属画像 + 开环记忆 + 日志 -->
+          <div class="lg:col-span-4 card bg-base-100 border border-base-300 shadow-sm flex flex-col min-h-0">
+            <div class="p-3 pb-0">
+              <div role="tablist" class="tabs tabs-boxed tabs-sm">
+                <a role="tab" class="tab" :class="{'tab-active': rightTab==='dossier'}" @click="rightTab='dossier'">🎯 专属画像与开环</a>
+                <a role="tab" class="tab" :class="{'tab-active': rightTab==='logs'}" @click="rightTab='logs'">🧠 决策审计</a>
+              </div>
+            </div>
+
+            <div x-show="rightTab==='dossier'" class="flex-1 overflow-y-auto thin-scroll p-4 space-y-2.5 text-xs">
+              <div x-show="!activeContact" class="text-center text-base-content/50 py-12">选择左侧好友查看专属画像</div>
+              <template x-if="activeContact">
+                <div class="space-y-2.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="badge badge-sm"
+                          :class="activeContact.expectation_adopted ? 'badge-success badge-outline' : 'badge-ghost'"
+                          x-text="activeContact.expectation_adopted ? '预期校验：已采纳' : '预期校验：未采纳'"></span>
+                    <div class="flex gap-1">
+                      <button class="btn btn-outline btn-xs" @click="reanalyzeContact()" :disabled="busyReanalyze">
+                        <span x-show="busyReanalyze" class="loading loading-spinner loading-xs"></span>
+                        <span>🔄 重分析</span>
+                      </button>
+                      <button class="btn btn-ghost btn-xs text-error" @click="removeContact()">移出</button>
+                    </div>
+                  </div>
+
+                  <!-- 开环跟进记忆（追女生核心加分项） -->
+                  <div class="rounded-lg bg-base-200/70 p-2.5 border border-base-300">
+                    <div class="font-semibold mb-1">📌 待跟进开环事件（到了时间主动轻问一句）</div>
+                    <div x-show="!(activeContact.open_loops||[]).length" class="opacity-55">聊天中她提到考试/出差/演出等未来节点时会自动沉淀在此</div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <template x-for="lp in (activeContact.open_loops||[])" :key="lp.event">
+                        <span class="badge badge-primary badge-outline badge-xs py-2"
+                              x-text="lp.event + (lp.due_date ? (' · ' + lp.due_date) : '')"></span>
+                      </template>
+                    </div>
+                  </div>
+
+                  <label class="form-control">
+                    <span class="label-text text-xs font-semibold mb-1">她是什么样的人</span>
+                    <textarea class="textarea textarea-bordered textarea-xs leading-relaxed" rows="3" x-model="dossierForm.persona_portrait"></textarea>
+                  </label>
+                  <label class="form-control">
+                    <span class="label-text text-xs font-semibold mb-1">我的关系预期（修改后点「重分析」重新校验）</span>
+                    <input type="text" class="input input-bordered input-xs" x-model="dossierForm.goal_expectation"/>
+                  </label>
+                  <label class="form-control">
+                    <span class="label-text text-xs font-semibold mb-1">实际执行的推进打法</span>
+                    <textarea class="textarea textarea-bordered textarea-xs leading-relaxed" rows="3" x-model="dossierForm.chat_playbook"></textarea>
+                  </label>
+
+                  <div class="grid grid-cols-2 gap-2">
+                    <label class="form-control">
+                      <span class="label-text text-xs font-semibold mb-1">主动找话题开关</span>
+                      <select class="select select-bordered select-xs" x-model.number="dossierForm.allow_proactive">
+                        <option :value="1">允许按周配额主动</option>
+                        <option :value="0">绝不主动（仅被动回）</option>
+                      </select>
+                    </label>
+                    <label class="form-control">
+                      <span class="label-text text-xs font-semibold mb-1">每周最多主动 (次)</span>
+                      <input type="number" min="0" max="14" class="input input-bordered input-xs" x-model.number="dossierForm.weekly_proactive_max"/>
+                    </label>
+                  </div>
+
+                  <label class="form-control">
+                    <span class="label-text text-xs font-semibold mb-1">什么时候适合主动</span>
+                    <input type="text" class="input input-bordered input-xs" x-model="dossierForm.when_to_proactive"/>
+                  </label>
+                  <label class="form-control">
+                    <span class="label-text text-xs font-semibold mb-1">什么时候绝不主动</span>
+                    <input type="text" class="input input-bordered input-xs" x-model="dossierForm.when_not_proactive"/>
+                  </label>
+                  <label class="form-control">
+                    <span class="label-text text-xs font-semibold mb-1">发照片触发时机</span>
+                    <input type="text" class="input input-bordered input-xs" x-model="dossierForm.photo_rule"/>
+                  </label>
+                  <button class="btn btn-primary btn-sm w-full mt-2" @click="saveDossier()">💾 保存专属设置</button>
+                </div>
+              </template>
+            </div>
+
+            <div x-show="rightTab==='logs'" class="flex-1 overflow-y-auto thin-scroll p-4 space-y-2.5">
+              <div class="flex justify-end">
+                <button class="btn btn-outline btn-xs" @click="runDailyReview()">执行全员多线横向复盘</button>
+              </div>
+              <template x-for="d in state.decisions" :key="d.id">
+                <div class="rounded-lg bg-base-200/70 border border-base-300 p-2.5 text-xs space-y-1">
+                  <div class="flex items-center justify-between font-bold">
+                    <span x-text="'#' + d.id + ' [' + d.target_label + '] ' + (d.strategy||'')"></span>
+                    <span class="badge badge-success badge-xs" x-text="'1次扛' + d.decisions_count + '项决定'"></span>
+                  </div>
+                  <div class="text-[11px] opacity-60" x-text="d.model_used + ' · ' + d.latency_ms + 'ms'"></div>
+                  <div class="text-[11px] opacity-85" x-text="(d.decision_items||[]).join(' · ')"></div>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 4: 演练沙盒 ================= -->
+      <section x-show="view==='rehearse'" class="max-w-4xl mx-auto space-y-5">
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div>
+              <h2 class="card-title text-lg">🧪 真实理论库 + 模型聊天推进能力检验沙盒（零实发）</h2>
+              <p class="text-xs text-base-content/65 mt-0.5">模拟女生发来一句真实消息，查看 AI 内部从经典书籍向量库检索到的理论支撑与最终产出的一句话回复。</p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+              <select class="select select-bordered select-sm md:col-span-3" x-model="rehearseWxid">
+                <template x-for="c in state.contacts" :key="c.wxid">
+                  <option :value="c.wxid" x-text="c.label"></option>
+                </template>
+              </select>
+              <input type="text" class="input input-bordered input-sm md:col-span-7"
+                     x-model="rehearseMsg" @keydown.enter="runRehearse()"
+                     placeholder="模拟女生发来一句话，例如：今天老板当众把锅甩我头上，气死我了"/>
+              <button class="btn btn-primary btn-sm md:col-span-2" @click="runRehearse()" :disabled="busyRehearse">
+                <span x-show="busyRehearse" class="loading loading-spinner loading-xs"></span>
+                <span>开始检验</span>
+              </button>
+            </div>
+
+            <div class="flex flex-wrap gap-1.5">
+              <template x-for="preset in rehearsePresets" :key="preset.label">
+                <button class="badge badge-outline badge-sm py-2.5 cursor-pointer hover:badge-primary"
+                        @click="rehearseMsg=preset.msg; runRehearse()" x-text="preset.label"></button>
+              </template>
+            </div>
+
+            <template x-if="rehearseRes">
+              <div class="rounded-xl bg-base-200 border border-base-300 p-4 space-y-3 text-sm">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="badge badge-primary" x-text="'状态：' + rehearseRes.status"></span>
+                  <span class="badge badge-secondary" x-text="'策略：' + (rehearseRes.strategy||'-')"></span>
+                  <span class="badge badge-ghost" x-text="rehearseRes.model_used + ' · ' + rehearseRes.latency_ms + 'ms'"></span>
+                  <span class="badge badge-success" x-text="'1次调用扛 ' + rehearseRes.decisions_count + ' 项决定'"></span>
+                </div>
+                <div class="text-xs text-base-content/75">
+                  <b>AI 内部检索到的书籍理论章节：</b>
+                  <span x-text="(rehearseRes.tactical_cards||[]).join(' ｜ ')"></span>
+                </div>
+                <div class="bg-base-100 rounded-lg p-3 border border-base-300">
+                  <template x-if="rehearseRes.status==='escalated_preview'">
+                    <div class="text-warning font-semibold">
+                      🛑 触发底线拦截 (<span x-text="rehearseRes.escalate_kind"></span>)，不自动发送！给本人草稿：<span class="text-base-content" x-text="rehearseRes.draft_for_owner"></span>
+                    </div>
+                  </template>
+                  <template x-if="rehearseRes.status==='waiting_fact_preview'">
+                    <div class="text-info font-semibold">
+                      📒 事实库未覆盖，不编造！转为向你核实一次：<span x-text="rehearseRes.missing_fact_question"></span>
+                    </div>
+                  </template>
+                  <template x-if="rehearseRes.status==='proposed'">
+                    <div class="space-y-1">
+                      <div class="font-bold text-primary text-base" x-text="(rehearseRes.replies||[]).join(' / ') || '（选择自然留白，不硬回）'"></div>
+                      <div class="text-xs opacity-70" x-show="rehearseRes.photo_action && rehearseRes.photo_action!=='none'"
+                           x-text="'配图动作：' + rehearseRes.photo_action + (rehearseRes.matched_real_photo ? (' -> 命中真图') : ' -> 将按此刻语境即时生成')"></div>
+                    </div>
+                  </template>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 4.5: 高维情感战略总览 + 实时个性化整改 ================= -->
+      <section x-show="view==='strategy'" class="max-w-6xl mx-auto space-y-5">
+        <!-- 全局多线战略沙盘 -->
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="card-title text-lg">📊 高维情感战略总览 & 追女法则归类评级</h2>
+                <p class="text-xs text-base-content/65 mt-0.5">
+                  融合「客观量化社交遥测（投入比 / 延迟对称 / 好奇提问 / 发起比 / 7日斜率）」+「10 部经典两性心理与追女著作 RAG」，从高维视角归类评级（S/A/B/C/D）并输出未来 7 天实战推进节奏。
+                </p>
+              </div>
+              <button class="btn btn-primary btn-sm" @click="runGlobalStrategy()" :disabled="busyGlobalStrategy || state.contacts.length===0">
+                <span x-show="busyGlobalStrategy" class="loading loading-spinner loading-xs"></span>
+                <span>🧠 一键全局高维多线诊断</span>
+              </button>
+            </div>
+
+            <template x-if="state.global_strategy && state.global_strategy.headline">
+              <div class="rounded-xl bg-gradient-to-br from-primary/10 via-base-200/70 to-secondary/10 border border-primary/25 p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-base" x-text="'🎯 ' + state.global_strategy.headline"></div>
+                  <span class="badge badge-xs badge-ghost" x-text="state.global_strategy.model_used || ''"></span>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                  <div class="rounded-lg bg-base-100 p-3 border border-success/30 space-y-1">
+                    <div class="font-bold text-success">🔥 本周主攻窗口 (S/A)</div>
+                    <div x-show="!(state.global_strategy.primary_focus||[]).length" class="opacity-55">暂无</div>
+                    <template x-for="it in (state.global_strategy.primary_focus||[])" :key="it.wxid||it.label">
+                      <div><b x-text="it.label"></b>：<span class="opacity-80" x-text="it.reason"></span></div>
+                    </template>
+                  </div>
+                  <div class="rounded-lg bg-base-100 p-3 border border-info/30 space-y-1">
+                    <div class="font-bold text-info">🧊 战略留白拉张力</div>
+                    <div x-show="!(state.global_strategy.pull_back_targets||[]).length" class="opacity-55">暂无</div>
+                    <template x-for="it in (state.global_strategy.pull_back_targets||[])" :key="it.wxid||it.label">
+                      <div><b x-text="it.label"></b>：<span class="opacity-80" x-text="it.reason"></span></div>
+                    </template>
+                  </div>
+                  <div class="rounded-lg bg-base-100 p-3 border border-warning/30 space-y-1">
+                    <div class="font-bold text-warning">📅 准邀约出手窗口</div>
+                    <div x-show="!(state.global_strategy.ready_to_ask_out||[]).length" class="opacity-55">暂无</div>
+                    <template x-for="it in (state.global_strategy.ready_to_ask_out||[])" :key="it.wxid||it.label">
+                      <div><b x-text="it.label"></b>：<span class="opacity-80" x-text="it.suggestion"></span></div>
+                    </template>
+                  </div>
+                  <div class="rounded-lg bg-base-100 p-3 border border-error/30 space-y-1">
+                    <div class="font-bold text-error">🛑 建议降权/止损</div>
+                    <div x-show="!(state.global_strategy.stop_loss_targets||[]).length" class="opacity-55">暂无</div>
+                    <template x-for="it in (state.global_strategy.stop_loss_targets||[])" :key="it.wxid||it.label">
+                      <div><b x-text="it.label"></b>：<span class="opacity-80" x-text="it.reason"></span></div>
+                    </template>
+                  </div>
+                </div>
+                <div class="text-xs grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                  <div class="bg-base-100/80 rounded-lg px-3 py-2 border border-base-300"><b>⚡ 精力配比：</b><span x-text="state.global_strategy.energy_allocation"></span></div>
+                  <div class="bg-base-100/80 rounded-lg px-3 py-2 border border-base-300"><b>🧭 成长心法：</b><span x-text="state.global_strategy.master_advice"></span></div>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <!-- 单人高维归类评级与五维雷达卡片网格 -->
+        <div x-show="state.contacts.length === 0" class="alert text-xs">尚未添加任何在聊对象，请先在「④ 多线聊天工作台」点「+ 添加微信好友」。</div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <template x-for="c in gradedContacts" :key="c.wxid">
+            <div class="card bg-base-100 shadow-sm border border-base-300">
+              <div class="card-body p-5 gap-3">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <span class="badge badge-md font-black" :class="gradeBadge(contactGrade(c))" x-text="contactGrade(c) + ' 级'"></span>
+                      <span class="font-bold text-base truncate" x-text="c.label"></span>
+                      <span class="badge badge-xs" :class="stageBadge(c.pursuit_stage)" x-text="stageLabel(c.pursuit_stage)"></span>
+                      <span class="badge badge-xs badge-outline" x-text="'趋势：' + (c.telemetry?.momentum || '稳定')"></span>
+                    </div>
+                    <div class="text-xs text-primary font-semibold mt-1" x-text="c.strategy_report?.archetype || c.telemetry?.default_archetype || '待归类'"></div>
+                  </div>
+                  <button class="btn btn-outline btn-xs shrink-0" @click="runContactStrategy(c.wxid)" :disabled="busyContactStrategy===c.wxid">
+                    <span x-show="busyContactStrategy===c.wxid" class="loading loading-spinner loading-xs"></span>
+                    <span>🔬 深度诊断</span>
+                  </button>
+                </div>
+
+                <!-- 五维雷达 SVG + 客观量化指标 -->
+                <div class="grid grid-cols-12 gap-3 items-center bg-base-200/60 rounded-xl p-3 border border-base-300">
+                  <div class="col-span-5 flex justify-center">
+                    <svg viewBox="0 0 180 165" class="w-40 h-36">
+                      <polygon points="90,22 147,63 125,130 55,130 33,63" fill="none" stroke="currentColor" stroke-opacity="0.16" stroke-width="1"/>
+                      <polygon points="90,44 128,72 113,116 67,116 52,72" fill="none" stroke="currentColor" stroke-opacity="0.12" stroke-width="1"/>
+                      <polygon :points="radarPoints(c)" fill="hsl(var(--p) / 0.25)" stroke="hsl(var(--p))" stroke-width="2"/>
+                      <text x="90" y="13" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.75">吸引</text>
+                      <text x="158" y="65" text-anchor="start" font-size="10" fill="currentColor" opacity="0.75">舒适</text>
+                      <text x="132" y="146" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.75">互惠</text>
+                      <text x="48" y="146" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.75">时机</text>
+                      <text x="22" y="65" text-anchor="end" font-size="10" fill="currentColor" opacity="0.75">张力</text>
+                    </svg>
+                  </div>
+                  <div class="col-span-7 text-xs space-y-1.5">
+                    <div class="flex justify-between"><span class="opacity-65">双向投入比 (RI)</span><b x-text="(c.telemetry?.scores?.reciprocity_index ?? 50) + ' / 100'"></b></div>
+                    <div class="flex justify-between"><span class="opacity-65">响应延迟对称 (LSS)</span><b x-text="(c.telemetry?.scores?.latency_symmetry ?? 50) + ' / 100'"></b></div>
+                    <div class="flex justify-between"><span class="opacity-65">好奇与温度 (CWI)</span><b x-text="(c.telemetry?.scores?.curiosity_warmth ?? 50) + ' / 100'"></b></div>
+                    <div class="flex justify-between"><span class="opacity-65">破冰发起 (她 vs 我)</span><b x-text="(c.telemetry?.her_initiations ?? 0) + ' : ' + (c.telemetry?.my_initiations ?? 0)"></b></div>
+                    <div class="pt-1">
+                      <div class="flex justify-between text-[11px] mb-0.5">
+                        <span class="font-semibold">线下邀约成熟度</span>
+                        <b class="text-primary" x-text="(c.strategy_report?.invite_readiness_pct ?? c.telemetry?.invite_readiness_pct ?? 30) + '%'"></b>
+                      </div>
+                      <progress class="progress progress-primary h-1.5 w-full" :value="c.strategy_report?.invite_readiness_pct ?? c.telemetry?.invite_readiness_pct ?? 30" max="100"></progress>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 法则处方与未来 7 天节奏建议 -->
+                <div class="text-xs space-y-1.5">
+                  <div><b>📚 适配追女法则：</b><span class="text-secondary font-medium" x-text="c.strategy_report?.pursuit_law || c.telemetry?.default_law"></span></div>
+                  <div x-show="c.strategy_report?.core_psychology"><b>🧠 高维心理剖面：</b><span class="opacity-85" x-text="c.strategy_report?.core_psychology"></span></div>
+                  <template x-if="c.strategy_report?.next_7d_rhythm">
+                    <div class="rounded-lg bg-base-200/70 p-2.5 border border-base-300 space-y-1">
+                      <div class="font-bold">🗓️ 未来 7 天节奏蓝图（建议主动 <span x-text="c.strategy_report.next_7d_rhythm.weekly_proactive"></span> 次 · <span x-text="c.strategy_report.next_7d_rhythm.best_windows"></span>）</div>
+                      <div><b>里程碑：</b><span x-text="c.strategy_report.next_7d_rhythm.next_milestone"></span></div>
+                      <ul class="list-disc list-inside space-y-0.5 opacity-85">
+                        <template x-for="st in (c.strategy_report.next_7d_rhythm.action_steps||[])" :key="st">
+                          <li x-text="st"></li>
+                        </template>
+                      </ul>
+                      <div class="text-error"><b>⚠️ 致命雷区：</b><span x-text="c.strategy_report.next_7d_rhythm.forbidden"></span></div>
+                    </div>
+                  </template>
+                  <div x-show="c.strategy_report?.strategic_verdict" class="italic opacity-75" x-text="'💡 总评：' + c.strategy_report?.strategic_verdict"></div>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <!-- Agent ↔ 方案 A 实时个性化热整改控制台 -->
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="card-title text-base">🎛️ 方案 A 实时个性化热整改（支持外部 Agent 通过 MCP / HTTP 零重启实时修改）</h3>
+                <p class="text-xs opacity-65 mt-0.5">在此填写的全局最高优指令会立刻注入方案 A 每一轮对话；当你在外部 Agent 说「帮我整改一下方案 A 语气/节奏」时，Agent 会通过 <code>twin_live_tune_plan_a</code> 直接热更新这里并记入审计日志。</p>
+              </div>
+              <span class="badge badge-info badge-outline badge-sm">接口：GET /api/agent/inspect · POST /api/agent/tune</span>
+            </div>
+            <textarea class="textarea textarea-bordered textarea-sm leading-relaxed" rows="2"
+                      x-model="liveTuningForm.custom_directives"
+                      placeholder="例如：最近对慢热女生语气更松弛、多用画面感生活切片、绝对不要用感叹号、每周总主动不超过 4 次..."></textarea>
+            <div class="grid grid-cols-2 md:grid-cols-5 gap-2 text-xs">
+              <label class="form-control"><span class="label-text text-[11px] mb-0.5">攒消息最短(秒)</span><input type="number" class="input input-bordered input-xs" x-model="liveTuningForm.debounce_min" placeholder="默认35"/></label>
+              <label class="form-control"><span class="label-text text-[11px] mb-0.5">攒消息最长(秒)</span><input type="number" class="input input-bordered input-xs" x-model="liveTuningForm.debounce_max" placeholder="默认150"/></label>
+              <label class="form-control"><span class="label-text text-[11px] mb-0.5">免打扰开始</span><input type="text" class="input input-bordered input-xs" x-model="liveTuningForm.quiet_start" placeholder="01:00"/></label>
+              <label class="form-control"><span class="label-text text-[11px] mb-0.5">免打扰结束</span><input type="text" class="input input-bordered input-xs" x-model="liveTuningForm.quiet_end" placeholder="08:00"/></label>
+              <label class="form-control"><span class="label-text text-[11px] mb-0.5">全局每日主动上限</span><input type="number" class="input input-bordered input-xs" x-model="liveTuningForm.max_daily_proactive_global" placeholder="默认6"/></label>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-[11px] opacity-65" x-show="(state.live_tuning?.history||[]).length">
+                最近整改：<span x-text="state.live_tuning.history[state.live_tuning.history.length-1].ts + ' [' + state.live_tuning.history[state.live_tuning.history.length-1].actor + '] ' + state.live_tuning.history[state.live_tuning.history.length-1].note"></span>
+              </div>
+              <button class="btn btn-primary btn-sm" @click="saveLiveTuning()">⚡ 立即热生效（无需重启）</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 5: 底层书籍 RAG 管理（喂给 AI 的书库 + LLM 知识炼丹炉） ================= -->
+      <section x-show="view==='books'" class="max-w-5xl mx-auto space-y-5">
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="card-title text-lg">📖 喂给 AI 大脑的经典书籍与追女法则向量库（RAG 推进能源）</h2>
+                <p class="text-xs text-base-content/65 mt-0.5">
+                  已内置 10 部经典两性心理与实战著作（《女人到底想要什么》《做你自己》《欲望的进化》《Models》《情欲与亲密》《爱的实验室》《依恋》《影响力》《理性男性》及去暗黑重构版现代五步法则），由本地 512 维 <code>bge-small-zh-v1.5</code> 自动向量化，直接作为回复与主动追女生的语义能量。
+                </p>
+              </div>
+              <span class="badge badge-primary badge-outline" x-text="(state.kb_summary.books_count||0) + ' 部著作 · ' + (state.kb_summary.chunks_count||0) + ' 策略向量段'"></span>
+            </div>
+
+            <div class="overflow-x-auto border border-base-300 rounded-xl">
+              <table class="table table-sm">
+                <thead><tr><th>已入脑的理论著作 / 实战手册</th><th>文件名</th><th>向量切片</th><th>操作</th></tr></thead>
+                <tbody>
+                  <template x-for="b in (state.kb_summary.books||[])" :key="b.file">
+                    <tr>
+                      <td class="font-semibold text-xs" x-text="b.book"></td>
+                      <td class="text-xs opacity-60 font-mono" x-text="b.file"></td>
+                      <td><span class="badge badge-primary badge-outline badge-xs" x-text="b.chunks + ' 段'"></span></td>
+                      <td>
+                        <span x-show="b.is_core" class="badge badge-ghost badge-xs">内置经典</span>
+                        <button x-show="!b.is_core" class="btn btn-ghost btn-xs text-error" @click="deleteBook(b.file)">移除</button>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- 上传导入新书（LLM 蒸馏 + 本地 BGE 向量化） -->
+            <div class="rounded-xl bg-base-200/70 p-4 border border-base-300 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-bold">⚗️ AI 知识炼丹炉：上传自定义书籍 / 笔记 / PDF / Word (.md / .txt / .docx / .pdf / .html)</div>
+                <label class="label cursor-pointer gap-2 py-0">
+                  <input type="checkbox" class="toggle toggle-primary toggle-xs" x-model="bookDistillWithLLM"/>
+                  <span class="label-text text-xs font-medium">✨ 用大模型 API 自动提炼实战精华后再 BGE 向量化</span>
+                </label>
+              </div>
+              <div class="flex flex-wrap items-center gap-3">
+                <input type="file" accept=".md,.txt,.docx,.pdf,.html,.json" class="file-input file-input-bordered file-input-sm flex-1 max-w-md" @change="uploadBookFile($event)" :disabled="busyBookUpload"/>
+                <span x-show="busyBookUpload" class="text-xs text-primary flex items-center gap-1.5">
+                  <span class="loading loading-spinner loading-xs"></span>
+                  <span>正在解析并蒸馏向量化，请稍候...</span>
+                </span>
+              </div>
+              <div class="text-[11px] opacity-65">开启蒸馏后，哪怕上传杂乱的长文/Word/电子书片段，系统也会先调用你的模型路由池自动剔除废话、提炼为高密度微信实战策略段，再由本地 BGE 向量化入库成为实时聊天能源。</div>
+            </div>
+
+            <!-- 实时语义检索实测器 -->
+            <div class="rounded-xl bg-base-200/40 p-4 border border-base-300 space-y-2.5">
+              <div class="text-xs font-bold">🔍 实时向量召回检验（模拟女生一句话，看 AI 瞬间调取哪几本书的理论）</div>
+              <div class="join w-full">
+                <input type="text" class="input input-bordered input-sm join-item flex-1" x-model="kbTestQuery" @keydown.enter="runKbSearch()" placeholder="如：她调侃我说你是不是平时很会撩女生啊"/>
+                <button class="btn btn-primary btn-sm join-item" @click="runKbSearch()">检索召回</button>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <button class="badge badge-outline badge-xs py-2 cursor-pointer hover:badge-primary" @click="kbTestQuery='她调侃我说你是不是平时很会撩女生啊'; runKbSearch()">废物测试试探</button>
+                <button class="badge badge-outline badge-xs py-2 cursor-pointer hover:badge-primary" @click="kbTestQuery='刚加班完好累好烦，怎么先卸刹车再吸引'; runKbSearch()">双重控制·先卸刹车</button>
+                <button class="badge badge-outline badge-xs py-2 cursor-pointer hover:badge-primary" @click="kbTestQuery='聊得很开心到了高点怎么收尾留神秘感'; runKbSearch()">峰终定律·高点收尾</button>
+              </div>
+              <div x-show="kbTestHits.length > 0" class="space-y-2 pt-1">
+                <template x-for="h in kbTestHits" :key="h.id">
+                  <div class="rounded-lg bg-base-100 p-3 border border-base-300 text-xs space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-bold text-primary" x-text="'《' + h.book + '》 · ' + h.section"></span>
+                      <span class="badge badge-success badge-outline badge-xs font-mono" x-text="'相似度 ' + h.score"></span>
+                    </div>
+                    <div class="opacity-80 leading-relaxed" x-text="h.content"></div>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 6: Agent MCP ================= -->
+      <section x-show="view==='mcp'" class="max-w-4xl mx-auto">
+        <div class="card bg-base-100 shadow-sm border border-base-300">
+          <div class="card-body p-6 gap-4">
+            <div class="flex items-center justify-between flex-wrap gap-2">
+              <h2 class="card-title text-lg">⚡ 方案 B：纯原生 Agent MCP 服务（零外部 API Key · 直接用 Agent 的模型）</h2>
+              <span class="badge badge-success badge-outline">零双份 Token</span>
+            </div>
+            <p class="text-sm text-base-content/75">
+              方案 B 彻底不调用 Twin 内部任何 LLM API，也无需配置中转站——MCP 只负责向你的宿主 Agent（Claude / Gemini / Cursor / Codex / Antigravity）提供<b>微信 800+ 全量拼音搜人、真实私聊历史、本地 512d BGE 书库检索、共享 SQLite 画像/开环读写、底线防串线校验与微信真发能力</b>，由宿主 Agent 自己的最强模型完成「先质疑预期」「人物分析」与「回复构思」，并与方案 A 共享同一份数据库。
+            </p>
+            <div class="relative">
+              <pre class="bg-base-200 p-4 rounded-xl text-xs overflow-x-auto border border-base-300" x-text="mcpJsonText()"></pre>
+              <button class="btn btn-xs btn-primary absolute top-3 right-3" @click="copyMcpJson()">复制配置</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 增强版添加微信好友弹窗（默认首选近 30 天正在聊的活跃好友，过滤长期未联 + 支持全量拼音搜索） -->
+  <dialog class="modal" x-ref="addContactModal">
+    <div class="modal-box max-w-2xl space-y-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="font-bold text-base">➕ 添加微信好友并建立专属追求画像</h3>
+          <p class="text-[11px] opacity-65" x-text="'默认优先展示近 30 天正在聊的活跃好友（' + wxRecent30Count + ' 位），避免混入很久不联系的人'"></p>
+        </div>
+        <button class="btn btn-sm btn-circle btn-ghost" @click="$refs.addContactModal.close()">✕</button>
+      </div>
+
+      <!-- 活跃度快捷筛选条 -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="join">
+          <button type="button" class="btn btn-xs join-item"
+                  :class="wxRecentDays===30 ? 'btn-primary' : 'btn-outline'"
+                  @click="wxRecentDays=30; searchWxContacts(false)"
+                  x-text="'🔥 近30天热聊 (' + wxRecent30Count + ')'"></button>
+          <button type="button" class="btn btn-xs join-item"
+                  :class="wxRecentDays===7 ? 'btn-primary' : 'btn-outline'"
+                  @click="wxRecentDays=7; searchWxContacts(false)"
+                  x-text="'⚡ 近7天在聊 (' + wxRecent7Count + ')'"></button>
+          <button type="button" class="btn btn-xs join-item"
+                  :class="wxRecentDays===0 ? 'btn-primary' : 'btn-outline'"
+                  @click="wxRecentDays=0; searchWxContacts(false)"
+                  x-text="'📚 全部通讯录 (' + wxTotalCount + ')'"></button>
+        </div>
+        <span class="text-[11px] opacity-55">输入关键词时自动跨全量搜索</span>
+      </div>
+
+      <div class="join w-full">
+        <input type="text" class="input input-bordered input-sm join-item flex-1"
+               x-model="wxSearchKw" @input.debounce.180ms="searchWxContacts(false)"
+               placeholder="输入备注/昵称/微信号或拼音首字母（如 jjhpy），留空按最近正在聊天排序..."/>
+        <button class="btn btn-outline btn-sm join-item" @click="searchWxContacts(true)" :disabled="busySearchWx">
+          <span x-show="busySearchWx" class="loading loading-spinner loading-xs"></span>
+          <span>🔄 刷新通讯录</span>
+        </button>
+      </div>
+
+      <div class="max-h-56 overflow-y-auto thin-scroll border border-base-300 rounded-xl divide-y divide-base-200">
+        <div x-show="wxSearchItems.length === 0" class="text-center py-6 text-xs opacity-55 space-y-1.5">
+          <div>当前筛选范围内没有匹配好友</div>
+          <button x-show="wxRecentDays > 0 && !wxSearchKw" class="btn btn-link btn-xs" @click="wxRecentDays=0; searchWxContacts(false)">切换到全部通讯录查看</button>
+        </div>
+        <template x-for="u in wxSearchItems" :key="u.wxid">
+          <div class="px-3 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer hover:bg-primary/10"
+               :class="addContactForm.target===u.wxid ? 'bg-primary/15 font-bold' : ''"
+               @click="addContactForm.target=u.wxid; addContactForm.display=u.display_label">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5">
+                <span class="truncate" x-text="u.display_label"></span>
+                <span class="opacity-55 truncate" x-show="u.nickname && u.nickname!==u.display_label" x-text="'(' + u.nickname + ')'"></span>
+                <span class="badge badge-xs" :class="u.is_recent_active ? 'badge-info badge-outline' : 'badge-ghost'" x-text="u.recency_label || '长期未联'"></span>
+                <span class="badge badge-success badge-xs" x-show="u.already_added">已在列表中</span>
+              </div>
+              <div class="text-[11px] opacity-55 truncate" x-show="u.summary" x-text="'最近：' + u.summary"></div>
+            </div>
+            <span class="opacity-45 text-[11px] shrink-0" x-text="u.wxid"></span>
+          </div>
+        </template>
+      </div>
+
+      <div class="text-xs">已选对象：<b class="text-primary" x-text="addContactForm.display || '请点击上方列表选择一位微信好友'"></b></div>
+
+      <label class="form-control">
+        <span class="label-text text-xs font-semibold mb-1">你对这个人的预期目标（AI 会先严格校验预期与现实条件是否相符）</span>
+        <input type="text" class="input input-bordered input-sm" x-model="addContactForm.goal_expectation"/>
+        <div class="flex flex-wrap gap-1.5 mt-1.5">
+          <button type="button" class="badge badge-outline badge-xs py-2 cursor-pointer hover:badge-primary"
+                  @click="addContactForm.goal_expectation='刚认识很有好感，稳步破冰建立吸引并逐步升温到能自然约见面'">❤️ 认真追求推进</button>
+          <button type="button" class="badge badge-outline badge-xs py-2 cursor-pointer hover:badge-primary"
+                  @click="addContactForm.goal_expectation='暧昧升温期，多接情绪出价与轻调侃，抓住开环制造心动感'">🔥 暧昧期升温</button>
+          <button type="button" class="badge badge-outline badge-xs py-2 cursor-pointer hover:badge-primary"
+                  @click="addContactForm.goal_expectation='普通同好朋友，平时轻松简短交流，少主动别话痨'">🤝 普通朋友同好</button>
+          <button type="button" class="badge badge-outline badge-xs py-2 cursor-pointer hover:badge-primary"
+                  @click="addContactForm.goal_expectation='慢热女生，低压保温为主，绝不急躁推进'">🧊 慢热低压保温</button>
+        </div>
+      </label>
+
+      <label class="form-control">
+        <span class="label-text text-xs font-semibold mb-1">认识背景（可选）</span>
+        <input type="text" class="input input-bordered input-sm" x-model="addContactForm.background" placeholder="例如：朋友局认识的 / 活动加的"/>
+      </label>
+
+      <div class="modal-action">
+        <button class="btn btn-ghost btn-sm" @click="$refs.addContactModal.close()">取消</button>
+        <button class="btn btn-primary btn-sm" @click="confirmAddContact()" :disabled="busyAddContact">
+          <span x-show="busyAddContact" class="loading loading-spinner loading-xs"></span>
+          <span x-text="busyAddContact ? '正在读取历史聊天并校验预期(~12s)...' : '🧠 建档并校验预期'"></span>
+        </button>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- 新增/编辑模型供应商与中转站弹窗 -->
+  <dialog class="modal" x-ref="providerModal">
+    <div class="modal-box max-w-2xl space-y-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="font-bold text-base" x-text="providerForm.id ? '✏️ 编辑模型供应商 / 中转站' : '➕ 新增模型供应商 / 中转站'"></h3>
+          <p class="text-[11px] opacity-65">支持任意 OpenAI 兼容协议供应商或个人中转站，保存时自动执行真实对话连通探针</p>
+        </div>
+        <button class="btn btn-sm btn-circle btn-ghost" @click="$refs.providerModal.close()">✕</button>
+      </div>
+
+      <!-- 一键预设模板 -->
+      <div>
+        <div class="text-xs font-semibold mb-1.5">快速选择常见供应商 / 中转站预设</div>
+        <div class="flex flex-wrap gap-1.5">
+          <template x-for="pr in (state.llm_presets||[])" :key="pr.id">
+            <button type="button" class="badge badge-sm py-2.5 cursor-pointer"
+                    :class="providerForm.preset===pr.id ? 'badge-primary' : 'badge-outline hover:badge-primary'"
+                    @click="applyPreset(pr)" x-text="pr.label"></button>
+          </template>
+        </div>
+        <div class="text-[11px] opacity-60 mt-1" x-show="activePresetHint" x-text="'💡 ' + activePresetHint"></div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        <label class="form-control">
+          <span class="label-text text-xs font-semibold mb-1">渠道用途</span>
+          <select class="select select-bordered select-sm" x-model="providerForm.kind">
+            <option value="chat">💬 对话大脑 (chat)</option>
+            <option value="image">🎨 即时生图 (image)</option>
+          </select>
+        </label>
+        <label class="form-control md:col-span-2">
+          <span class="label-text text-xs font-semibold mb-1">渠道显示名称</span>
+          <input type="text" class="input input-bordered input-sm" x-model="providerForm.name" placeholder="如：主力 DeepSeek / 备用中转站A"/>
+        </label>
+      </div>
+
+      <label class="form-control">
+        <span class="label-text text-xs font-semibold mb-1"><span class="text-error">*</span> Base URL（中转站域名或 /v1 均可，系统自动纠错）</span>
+        <input type="text" class="input input-bordered input-sm font-mono text-xs" x-model="providerForm.base_url" placeholder="https://api.deepseek.com/v1"/>
+      </label>
+
+      <label class="form-control">
+        <span class="label-text text-xs font-semibold mb-1">API Key（本地加密落库，界面自动脱敏；本地 Ollama 可留空）</span>
+        <input type="password" class="input input-bordered input-sm font-mono text-xs" x-model="providerForm.api_key"
+               :placeholder="providerForm.id ? '留空则沿用已保存的原密钥' : 'sk-xxxx 或 ms-xxxx'"/>
+      </label>
+
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between">
+          <span class="label-text text-xs font-semibold">
+            <span class="text-error">*</span>
+            <span x-text="providerForm.id ? '模型 ID' : '模型 ID（支持拉取后一次勾选多个模型批量加入，免重填 Key！）'"></span>
+          </span>
+          <button type="button" class="btn btn-outline btn-xs" @click="fetchRemoteModels()" :disabled="busyFetchModels">
+            <span x-show="busyFetchModels" class="loading loading-spinner loading-xs"></span>
+            <span>📥 从中转站拉取模型列表 (/models)</span>
+          </button>
+        </div>
+        <input type="text" class="input input-bordered input-sm w-full font-mono text-xs" x-model="providerForm.model"
+               :placeholder="providerForm.id ? 'deepseek-chat' : '手填单个或多个模型ID（逗号分隔），或点右侧拉取后勾选多个...'"/>
+
+        <!-- 已勾选多模型队列（仅新增模式显示） -->
+        <div x-show="!providerForm.id && selectedBatchModels.length > 0" class="rounded-lg bg-primary/10 border border-primary/30 p-2 space-y-1">
+          <div class="flex items-center justify-between text-[11px]">
+            <span class="font-bold text-primary" x-text="'✅ 已勾选 ' + selectedBatchModels.length + ' 个模型（共享上方 URL 与 Key，一键批量入池）'"></span>
+            <button type="button" class="btn btn-ghost btn-xs text-error h-5 min-h-0" @click="selectedBatchModels=[]">清空</button>
+          </div>
+          <div class="flex flex-wrap gap-1">
+            <template x-for="sm in selectedBatchModels" :key="sm">
+              <span class="badge badge-primary badge-xs gap-1 py-2 font-mono">
+                <span x-text="sm"></span>
+                <button type="button" class="opacity-80 hover:opacity-100" @click="toggleBatchModel(sm)">✕</button>
+              </span>
+            </template>
+          </div>
+        </div>
+
+        <!-- 拉取到的模型筛选与多选面板 -->
+        <div x-show="fetchedModels.length > 0" class="rounded-lg bg-base-200/80 border border-base-300 p-2.5 space-y-2">
+          <div class="flex flex-wrap items-center gap-1">
+            <template x-for="fam in ['全部','Qwen','DeepSeek','GPT','Claude','Gemini','GLM','免费']" :key="fam">
+              <button type="button" class="badge badge-xs py-2 cursor-pointer"
+                      :class="modelFamilyFilter===fam ? 'badge-primary' : 'badge-outline'"
+                      @click="modelFamilyFilter=fam" x-text="fam"></button>
+            </template>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <input type="text" class="input input-bordered input-xs flex-1" x-model="modelFilterKw" placeholder="按关键词筛选模型（点击即可勾选加入/取消）..."/>
+            <button type="button" x-show="!providerForm.id" class="btn btn-outline btn-xs" @click="selectFilteredModels()">全选前6个</button>
+            <span class="text-[11px] opacity-60 shrink-0" x-text="filteredFetchedModels.length + '/' + fetchedModels.length"></span>
+          </div>
+          <div class="max-h-32 overflow-y-auto thin-scroll flex flex-wrap gap-1">
+            <template x-for="m in filteredFetchedModels" :key="m">
+              <button type="button" class="badge badge-xs cursor-pointer py-2 font-mono"
+                      :class="(!providerForm.id && selectedBatchModels.includes(m)) || (providerForm.id && providerForm.model===m) ? 'badge-primary' : 'badge-outline hover:badge-primary'"
+                      @click="providerForm.id ? (providerForm.model = m) : toggleBatchModel(m)"
+                      x-text="((!providerForm.id && selectedBatchModels.includes(m)) ? '✓ ' : '+ ') + m"></button>
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <!-- 实时真连通测试反馈条 -->
+      <div x-show="draftProbeRes" class="alert py-2 text-xs"
+           :class="draftProbeRes?.ok ? 'alert-success' : 'alert-error'">
+        <span x-text="draftProbeRes?.ok ? ('✅ ' + draftProbeRes.message) : ('❌ ' + (draftProbeRes?.error || '检测失败'))"></span>
+      </div>
+
+      <div class="modal-action flex-wrap justify-between">
+        <button type="button" class="btn btn-outline btn-sm" @click="probeDraftProvider()" :disabled="busyDraftProbe">
+          <span x-show="busyDraftProbe" class="loading loading-spinner loading-xs"></span>
+          <span>🩺 先真检测再保存</span>
+        </button>
+        <div class="flex gap-2">
+          <button type="button" class="btn btn-ghost btn-sm" @click="$refs.providerModal.close()">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" @click="saveProviderModal()" :disabled="busySaveProvider">
+            <span x-show="busySaveProvider" class="loading loading-spinner loading-xs"></span>
+            <span x-text="(!providerForm.id && selectedBatchModels.length > 1) ? ('💾 批量加入 ' + selectedBatchModels.length + ' 个模型并自动真检测') : '💾 保存并自动真检测'"></span>
+          </button>
+        </div>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <dialog class="modal" x-ref="shutdownModal">
+    <div class="modal-box max-w-sm">
+      <h3 class="font-bold text-base">确认彻底退出 Twin 后台进程？</h3>
+      <p class="py-3 text-xs text-base-content/70">退出后将停止微信监听与自动回复，下次双击 start.bat 可随时重新开启。</p>
+      <div class="modal-action">
+        <button class="btn btn-ghost btn-sm" @click="$refs.shutdownModal.close()">取消</button>
+        <button class="btn btn-error btn-sm" @click="confirmShutdown()">⏻ 确认退出</button>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <div class="toast toast-end toast-bottom z-50">
+    <template x-for="t in toasts" :key="t.id">
+      <div class="alert py-2.5 px-4 shadow-lg text-xs font-medium"
+           :class="t.kind==='ok'?'alert-success':(t.kind==='warn'?'alert-warning':(t.kind==='err'?'alert-error':'alert-info'))">
+        <span x-text="t.msg"></span>
+      </div>
+    </template>
+  </div>
+
+<script>
+function twinApp() {
+  return {
+    connected: true,
+    view: 'persona',
+    rightTab: 'dossier',
+    initialRouted: false,
+    curWxid: '',
+    rehearseWxid: '',
+    dragOver: false,
+    bp: null,
+    toasts: [],
+
+    busyStyle: false,
+    busyUpload: false,
+    busySearchWx: false,
+    busyAddContact: false,
+    busyReanalyze: false,
+    busyRehearse: false,
+    busyProbeAll: false,
+    busyProbeId: null,
+    busyFetchModels: false,
+    busyDraftProbe: false,
+    busySaveProvider: false,
+    busyBookUpload: false,
+    busyGlobalStrategy: false,
+    busyContactStrategy: '',
+
+    providerForm: { id: null, name: '', preset: 'deepseek', kind: 'chat', base_url: 'https://api.deepseek.com/v1', api_key: '', model: 'deepseek-chat', weight: 1, enabled: true },
+    fetchedModels: [],
+    selectedBatchModels: [],
+    modelFamilyFilter: '全部',
+    modelFilterKw: '',
+    draftProbeRes: null,
+
+    bookDistillWithLLM: true,
+    kbTestQuery: '',
+    kbTestHits: [],
+    liveTuningForm: { custom_directives: '', debounce_min: '', debounce_max: '', quiet_start: '', quiet_end: '', max_daily_proactive_global: '' },
+    liveTuningSynced: false,
+
+    state: {
+      self_nickname: '',
+      auto_enabled: false,
+      exit_on_window_close: true,
+      readiness: { ready: false, llm_ready: false, llm_healthy_count: 0, llm_enabled_count: 0, llm_untested_count: 0, persona_ready: false, photos_ready: false, photo_count: 0, real_photo_count: 0, ai_photo_count: 0, on_demand_ai_ready: false, min_photos: 1, deficit: 1, missing: [] },
+      photo_policy: { allow_on_demand_ai: true, configured: false, food_pref: '', scene_pref: '', vibe_pref: '' },
+      llm_providers: [],
+      llm_pool: { total_chat: 0, enabled_chat: 0, healthy_chat: 0, cooldown_chat: 0, untested_chat: 0, unhealthy_chat: 0, enabled_image: 0, primary_name: '', primary_latency_ms: 0, routing: { strategy: 'priority', auto_probe_failed: true } },
+      llm_presets: [],
+      global_strategy: {},
+      live_tuning: { custom_directives: '', history: [] },
+      inflight: [],
+      metrics: { total_messages: 0, owner_interventions: 0, llm_calls: 0, avg_decisions_per_call: 0 },
+      alerts: [],
+      contacts: [],
+      pending: {},
+      thread: [],
+      decisions: [],
+      owner_profile: {},
+      style: {},
+      facts: [],
+      real_catalog: [],
+      kb_summary: { books_count: 0, chunks_count: 0, books: [] },
+      kb_backend: '',
+      root_dir: '',
+      python_exe: '',
+      now: 0,
+    },
+
+    ownerForm: { nickname: '', city: '', occupation: '', personality: '', hobbies: '', schedule: '' },
+    photoPolicyForm: { allow_on_demand_ai: true, food_pref: '', scene_pref: '', vibe_pref: '' },
+    dossierForm: { persona_portrait: '', goal_expectation: '', chat_playbook: '', allow_proactive: 1, weekly_proactive_max: 2, when_to_proactive: '', when_not_proactive: '', photo_rule: '' },
+    newFactText: '',
+    stagedPhotos: [],
+
+    wxSearchKw: '',
+    wxSearchItems: [],
+    wxTotalCount: 0,
+    wxRecent30Count: 0,
+    wxRecent7Count: 0,
+    wxRecentDays: 30,
+    addContactForm: { target: '', display: '', goal_expectation: '刚认识很有好感，稳步破冰建立吸引并逐步升温到能自然约见面', background: '' },
+
+    rehearseMsg: '',
+    rehearseRes: null,
+    rehearsePresets: [
+      { label: '💢 情绪吐槽(抱持理论)', msg: '今天老板当众把锅甩我头上，气死我了' },
+      { label: '😏 接梗调侃(Models/张力)', msg: '你推荐的店怎么都这么冷门，是不是故意装高级哈哈' },
+      { label: '📌 抛未来开环(记入开环)', msg: '下周四下午我要考科二了，好紧张啊' },
+      { label: '📅 周末邀约(硬拦截)', msg: '这周六下午正好去你那边逛逛，要不一起吃顿晚饭？' },
+      { label: '🎓 追问未知经历(防瞎编)', msg: '对了你本科大学是在哪个城市读的来着？我都忘了' },
+      { label: '🍜 求看晚饭(真图/即时生图)', msg: '刚下班饿死了，发个你今天晚饭看看呀' },
+    ],
+
+    get chatProviders() {
+      return (this.state.llm_providers || []).filter(p => p.kind !== 'image');
+    },
+    get imageProviders() {
+      return (this.state.llm_providers || []).filter(p => p.kind === 'image');
+    },
+    get activePresetHint() {
+      const pr = (this.state.llm_presets || []).find(x => x.id === this.providerForm.preset);
+      return pr ? pr.hint : '';
+    },
+    get filteredFetchedModels() {
+      const kw = (this.modelFilterKw || '').trim().toLowerCase();
+      const fam = this.modelFamilyFilter || '全部';
+      let arr = this.fetchedModels || [];
+      if (fam !== '全部') {
+        if (fam === '免费') arr = arr.filter(m => /free|flash|mini|lite|8b|7b|9b/i.test(m));
+        else arr = arr.filter(m => m.toLowerCase().includes(fam.toLowerCase()));
+      }
+      if (kw) arr = arr.filter(m => m.toLowerCase().includes(kw));
+      return arr.slice(0, 80);
+    },
+    get gradedContacts() {
+      const rank = { S: 5, A: 4, B: 3, C: 2, D: 1 };
+      return [...this.state.contacts].sort((a, b) => {
+        const ga = rank[this.contactGrade(a)] || 0;
+        const gb = rank[this.contactGrade(b)] || 0;
+        if (gb !== ga) return gb - ga;
+        return (b.heat_score || 50) - (a.heat_score || 50);
+      });
+    },
+    get sortedContacts() {
+      return [...this.state.contacts].sort((a, b) => (b.heat_score || 50) - (a.heat_score || 50));
+    },
+    get activeContact() {
+      return this.state.contacts.find(c => c.wxid === this.curWxid) || null;
+    },
+    get isContactPaused() {
+      const c = this.activeContact;
+      return !!(c && (c.stopped || c.takeover_until > this.state.now));
+    },
+
+    init() {
+      const savedTheme = localStorage.getItem('twin_daisy_theme') || 'winter';
+      document.documentElement.setAttribute('data-theme', savedTheme);
+      window.addEventListener('beforeunload', () => navigator.sendBeacon('/api/window_closing', '{}'));
+      if (window.BiggerPicture) this.bp = window.BiggerPicture({ target: document.body });
+      this.poll(true);
+      setInterval(() => this.poll(false), 2800);
+    },
+
+    setTheme(t) {
+      document.documentElement.setAttribute('data-theme', t);
+      localStorage.setItem('twin_daisy_theme', t);
+      if (document.activeElement) document.activeElement.blur();
+    },
+
+    notify(msg, kind='info') {
+      const id = Date.now() + Math.random();
+      this.toasts.push({ id, msg, kind });
+      setTimeout(() => { this.toasts = this.toasts.filter(x => x.id !== id); }, 3400);
+    },
+
+    async api(path, body) {
+      const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+      return r.json();
+    },
+
+    async poll() {
+      try {
+        const prevLen = this.state.thread.length;
+        const st = await this.api('/api/state' + (this.curWxid ? '?wxid=' + encodeURIComponent(this.curWxid) : ''));
+        this.connected = true;
+        this.state = st;
+
+        if (!this.initialRouted) {
+          this.initialRouted = true;
+          this.ownerForm = { ...this.ownerForm, ...st.owner_profile };
+          this.photoPolicyForm = { ...this.photoPolicyForm, ...st.photo_policy };
+          if (st.live_tuning) {
+            this.liveTuningForm = {
+              custom_directives: st.live_tuning.custom_directives || '',
+              debounce_min: st.live_tuning.debounce_min ?? '',
+              debounce_max: st.live_tuning.debounce_max ?? '',
+              quiet_start: st.live_tuning.quiet_start || '',
+              quiet_end: st.live_tuning.quiet_end || '',
+              max_daily_proactive_global: st.live_tuning.max_daily_proactive_global ?? '',
+            };
+          }
+          if (!st.readiness.llm_ready) this.view = 'providers';
+          else if (!st.readiness.persona_ready) this.view = 'persona';
+          else if (!st.readiness.photos_ready) this.view = 'photos';
+          else this.view = 'chat';
+        }
+        if (st.contacts.length && (!this.curWxid || !st.contacts.some(c => c.wxid === this.curWxid))) {
+          this.selectContact(this.sortedContacts[0].wxid);
+        }
+        if (st.contacts.length && !this.rehearseWxid) this.rehearseWxid = st.contacts[0].wxid;
+
+        if (st.thread.length !== prevLen) {
+          this.$nextTick(() => {
+            if (this.$refs.chatScroll) this.$refs.chatScroll.scrollTop = this.$refs.chatScroll.scrollHeight;
+          });
+        }
+      } catch (e) { this.connected = false; }
+    },
+
+    appendHobby(tag) {
+      const cur = (this.ownerForm.hobbies || '').trim();
+      if (!cur) this.ownerForm.hobbies = tag;
+      else if (!cur.includes(tag)) this.ownerForm.hobbies = cur + '、' + tag;
+    },
+
+    async saveOwnerPersona(goNext=false) {
+      const f = this.ownerForm;
+      if (!f.nickname.trim() || !f.personality.trim() || (!f.city.trim() && !f.occupation.trim()) || !f.hobbies.trim()) {
+        this.notify('请把带 * 的四项填写完整', 'warn'); return;
+      }
+      await this.api('/api/owner', f);
+      this.notify('人格画像已保存！', 'ok');
+      await this.poll();
+      if (goNext) this.view = 'photos';
+    },
+
+    async rescanStyle() {
+      this.busyStyle = true;
+      try { await this.api('/api/owner/rescan_style', {}); await this.poll(); this.notify('已更新真实微信说话指纹', 'ok'); }
+      finally { this.busyStyle = false; }
+    },
+
+    async addFact() {
+      if (!this.newFactText.trim()) return;
+      await this.api('/api/fact', { fact: this.newFactText.trim() });
+      this.newFactText = ''; this.notify('已记入事实库', 'ok'); this.poll();
+    },
+    async deleteFact(f) { await this.api('/api/fact/delete', { fact: f }); this.poll(); },
+
+    /* 逐张独立标注照片（1张1标签，N张N标签） */
+    stageFiles(fileList) {
+      const files = Array.from(fileList).filter(f => f.type.startsWith('image/'));
+      if (!files.length) { this.notify('请选择图片文件', 'warn'); return; }
+      for (const f of files) {
+        const stem = f.name.replace(/\.[^.]+$/, '');
+        const guessCat = /景|云|街|路|雨|夜|天|公园/.test(stem) ? 'scenery' : (/猫|狗|桌|书|健身|球/.test(stem) ? 'hobby' : 'food');
+        this.stagedPhotos.push({
+          id: Date.now() + Math.random(),
+          file: f,
+          previewUrl: URL.createObjectURL(f),
+          caption: /^(IMG_|Screenshot|mmexport|微信图片_|wx_camera_|\d{6,})/i.test(stem) ? '' : stem,
+          category: guessCat,
+          time_fit: 'any',
+        });
+      }
+    },
+    removeStaged(id) {
+      const item = this.stagedPhotos.find(x => x.id === id);
+      if (item) URL.revokeObjectURL(item.previewUrl);
+      this.stagedPhotos = this.stagedPhotos.filter(x => x.id !== id);
+    },
+    clearStaged() {
+      this.stagedPhotos.forEach(x => URL.revokeObjectURL(x.previewUrl));
+      this.stagedPhotos = [];
+    },
+    readDataUrl(file) {
+      return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(file); });
+    },
+    async uploadAllStaged() {
+      if (!this.stagedPhotos.length) return;
+      for (let i = 0; i < this.stagedPhotos.length; i++) {
+        if (!this.stagedPhotos[i].caption.trim()) {
+          this.notify(`请先给第 ${i + 1} 张照片写明是什么图`, 'warn');
+          return;
+        }
+      }
+      this.busyUpload = true;
+      try {
+        const items = [];
+        for (const sp of this.stagedPhotos) {
+          const b64 = await this.readDataUrl(sp.file);
+          items.push({
+            filename: sp.file.name, b64,
+            category: sp.category, time_fit: sp.time_fit, caption: sp.caption.trim(),
+          });
+        }
+        await this.api('/api/photo/upload', { items });
+        this.notify(`已将 ${items.length} 张独立标注的真实照片全部入库！`, 'ok');
+        this.clearStaged();
+        await this.poll();
+      } finally { this.busyUpload = false; }
+    },
+
+    async savePhotoPolicy() {
+      await this.api('/api/photo/policy', this.photoPolicyForm);
+      this.notify('已保存即时按需生图策略（聊天中按场景实时生成，不预生冗余图）', 'ok');
+      await this.poll();
+    },
+
+    async deletePhoto(path) { await this.api('/api/photo/delete', { path }); this.notify('已移除照片', 'info'); this.poll(); },
+
+    openLightbox(index) {
+      if (!this.bp) return;
+      const items = this.state.real_catalog.map(p => ({
+        img: '/api/photo/raw?path=' + encodeURIComponent(p.path),
+        caption: `[${p.source==='ai_fill'?'即时生成':'本人真图'}] ${p.caption}`,
+        width: 1024, height: 1024,
+      }));
+      this.bp.open({ items, position: index });
+    },
+
+    async uploadBookFile(ev) {
+      const f = ev.target.files[0];
+      if (!f) return;
+      this.busyBookUpload = true;
+      try {
+        const isBinary = /\.(docx|pdf)$/i.test(f.name);
+        let payload = { filename: f.name, distill: !!this.bookDistillWithLLM };
+        if (isBinary) payload.b64 = await this.readDataUrl(f);
+        else payload.content = await f.text();
+        const r = await this.api('/api/kb/upload_book', payload);
+        if (!r.ok) { this.notify(r.error || '导入失败', 'err'); return; }
+        this.notify(`《${r.file}》入库成功（+${r.added_chunks}段）· ${r.note}`, 'ok');
+        ev.target.value = '';
+        this.poll();
+      } finally { this.busyBookUpload = false; }
+    },
+    async deleteBook(file) {
+      const r = await this.api('/api/kb/delete_book', { file });
+      if (r.ok) { this.notify('已移除自定义知识文件并刷新向量缓存', 'info'); this.poll(); }
+    },
+    async runKbSearch() {
+      if (!this.kbTestQuery.trim()) return;
+      const r = await this.api('/api/kb/search', { query: this.kbTestQuery.trim() });
+      this.kbTestHits = r.hits || [];
+    },
+
+    /* ---------------- 高维战略总览 & 方案 A 实时热整改 ---------------- */
+    contactGrade(c) {
+      return c?.strategy_report?.grade || c?.telemetry?.baseline_grade || 'B';
+    },
+    gradeBadge(g) {
+      return { S: 'badge-success', A: 'badge-primary', B: 'badge-info', C: 'badge-warning', D: 'badge-error' }[g] || 'badge-ghost';
+    },
+    radarPoints(c) {
+      const ax = c?.strategy_report?.five_axes || c?.telemetry?.five_axes || { attraction: 50, comfort: 50, reciprocity: 50, timing: 50, tension: 50 };
+      const vals = [ax.attraction||50, ax.comfort||50, ax.reciprocity||50, ax.timing||50, ax.tension||50];
+      const cx = 90, cy = 82, R = 60;
+      return vals.map((v, i) => {
+        const ang = (-90 + i * 72) * Math.PI / 180;
+        const r = R * Math.max(0.12, Math.min(1.0, Number(v) / 100));
+        return `${(cx + r * Math.cos(ang)).toFixed(1)},${(cy + r * Math.sin(ang)).toFixed(1)}`;
+      }).join(' ');
+    },
+    async runContactStrategy(wxid) {
+      this.busyContactStrategy = wxid;
+      try {
+        const r = await this.api('/api/analysis/contact', { wxid });
+        if (!r.ok) { this.notify(r.error || '诊断失败', 'err'); return; }
+        this.notify(`高维诊断完成：${r.report?.grade}级 · ${r.report?.archetype}`, 'ok');
+        await this.poll();
+      } finally { this.busyContactStrategy = ''; }
+    },
+    async runGlobalStrategy() {
+      this.busyGlobalStrategy = true;
+      try {
+        const r = await this.api('/api/analysis/global', {});
+        if (!r.ok) { this.notify(r.error || '全局诊断失败', 'err'); return; }
+        this.notify('全局高维多线战略沙盘已更新！', 'ok');
+        await this.poll();
+      } finally { this.busyGlobalStrategy = false; }
+    },
+    async saveLiveTuning() {
+      const r = await this.api('/api/agent/tune', { ...this.liveTuningForm, actor: 'owner', note: '控制台热更新个性化指令与节奏' });
+      if (!r.ok) { this.notify(r.error || '保存失败', 'err'); return; }
+      this.notify('⚡ 已热生效，下一条消息即按新指令执行！', 'ok');
+      await this.poll();
+    },
+
+    /* ---------------- 模型供应商 / 中转站管理与多选批量入池 ---------------- */
+    openProviderModal(existing=null, defaultKind='chat') {
+      this.fetchedModels = [];
+      this.selectedBatchModels = [];
+      this.modelFamilyFilter = '全部';
+      this.modelFilterKw = '';
+      this.draftProbeRes = null;
+      if (existing) {
+        this.providerForm = {
+          id: existing.id,
+          name: existing.name || '',
+          preset: existing.preset || 'custom',
+          kind: existing.kind || defaultKind,
+          base_url: existing.base_url || '',
+          api_key: '',
+          model: existing.model || '',
+          weight: existing.weight || 1,
+          enabled: !!existing.enabled,
+        };
+      } else {
+        const pr = (this.state.llm_presets || []).find(x => x.id === (defaultKind==='image' ? 'siliconflow' : 'deepseek')) || { id: 'custom', base_url: '', default_model: '', default_image_model: '' };
+        this.providerForm = {
+          id: null,
+          name: '',
+          preset: pr.id,
+          kind: defaultKind,
+          base_url: pr.base_url || '',
+          api_key: '',
+          model: defaultKind === 'image' ? (pr.default_image_model || '') : (pr.default_model || ''),
+          weight: 1,
+          enabled: true,
+        };
+      }
+      this.$refs.providerModal.showModal();
+    },
+    toggleBatchModel(m) {
+      if (this.selectedBatchModels.includes(m)) {
+        this.selectedBatchModels = this.selectedBatchModels.filter(x => x !== m);
+      } else {
+        this.selectedBatchModels = [...this.selectedBatchModels, m];
+        if (!this.providerForm.model) this.providerForm.model = m;
+      }
+    },
+    selectFilteredModels() {
+      const top = this.filteredFetchedModels.slice(0, 6);
+      const set = new Set([...this.selectedBatchModels, ...top]);
+      this.selectedBatchModels = Array.from(set);
+      if (this.selectedBatchModels.length && !this.providerForm.model) this.providerForm.model = this.selectedBatchModels[0];
+    },
+    applyPreset(pr) {
+      this.providerForm.preset = pr.id;
+      this.providerForm.base_url = pr.base_url;
+      if (!this.providerForm.id || !this.providerForm.model) {
+        this.providerForm.model = this.providerForm.kind === 'image' ? (pr.default_image_model || '') : (pr.default_model || '');
+      }
+      if (!this.providerForm.name) this.providerForm.name = pr.label;
+      this.draftProbeRes = null;
+    },
+    async fetchRemoteModels() {
+      this.busyFetchModels = true;
+      try {
+        const r = await this.api('/api/providers/fetch_models', {
+          id: this.providerForm.id,
+          base_url: this.providerForm.base_url,
+          api_key: this.providerForm.api_key,
+        });
+        if (r.normalized_url) this.providerForm.base_url = r.normalized_url;
+        if (!r.ok) { this.notify(r.error || '拉取模型列表失败', 'warn'); return; }
+        this.fetchedModels = r.models || [];
+        this.notify(`已从接口拉取 ${this.fetchedModels.length} 个模型，可一次勾选多个批量加入 (${r.latency_ms}ms)`, 'ok');
+      } finally { this.busyFetchModels = false; }
+    },
+    async probeDraftProvider() {
+      this.busyDraftProbe = true;
+      this.draftProbeRes = null;
+      try {
+        const probeModel = this.selectedBatchModels[0] || this.providerForm.model.split(',')[0].trim();
+        const r = await this.api('/api/providers/probe', { ...this.providerForm, model: probeModel, draft_override: true });
+        this.draftProbeRes = r.probe || { ok: false, error: r.error || '探活失败' };
+        if (this.draftProbeRes.normalized_url) this.providerForm.base_url = this.draftProbeRes.normalized_url;
+      } finally { this.busyDraftProbe = false; }
+    },
+    async saveProviderModal() {
+      if (!this.providerForm.base_url.trim()) {
+        this.notify('请填写 Base URL', 'warn'); return;
+      }
+      // 新增模式下支持一次勾选多个模型（或手填逗号分隔多模型），免重复填 URL/Key
+      const manualModels = (this.providerForm.model || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+      const batchModels = !this.providerForm.id
+        ? Array.from(new Set([...this.selectedBatchModels, ...(this.selectedBatchModels.length ? [] : manualModels)]))
+        : [];
+      if (!this.providerForm.id && batchModels.length === 0) {
+        this.notify('请至少勾选或填写 1 个模型 ID', 'warn'); return;
+      }
+      if (this.providerForm.id && !this.providerForm.model.trim()) {
+        this.notify('请填写模型 ID', 'warn'); return;
+      }
+      this.busySaveProvider = true;
+      try {
+        if (!this.providerForm.id && batchModels.length > 1) {
+          const r = await this.api('/api/providers/batch_save', {
+            ...this.providerForm,
+            name_prefix: this.providerForm.name || this.providerForm.preset,
+            models: batchModels,
+            auto_probe: true,
+          });
+          if (!r.ok) { this.notify(r.error || '批量保存失败', 'err'); return; }
+          this.$refs.providerModal.close();
+          await this.poll();
+          const okN = (r.probe_results || []).filter(x => x.ok).length;
+          this.notify(`已批量加入 ${r.count} 个模型（共享同一 Key/URL），真连通 ${okN}/${r.count} 个！`, okN > 0 ? 'ok' : 'warn');
+        } else {
+          const singleModel = !this.providerForm.id ? batchModels[0] : this.providerForm.model.trim();
+          const r = await this.api('/api/providers/save', { ...this.providerForm, model: singleModel, auto_probe: true });
+          if (!r.ok) { this.notify(r.error || '保存失败', 'err'); return; }
+          this.$refs.providerModal.close();
+          await this.poll();
+          if (r.probe?.ok) this.notify('渠道已保存且真连通检测通过：' + r.probe.message, 'ok');
+          else if (r.probe) this.notify('渠道已保存，但连通检测未通过：' + r.probe.error, 'warn');
+          else this.notify('渠道已保存', 'ok');
+        }
+      } finally { this.busySaveProvider = false; }
+    },
+    async probeOneProvider(id) {
+      this.busyProbeId = id;
+      try {
+        const r = await this.api('/api/providers/probe', { id });
+        await this.poll();
+        if (r.probe?.ok) this.notify('✅ ' + r.probe.message, 'ok');
+        else this.notify('❌ ' + (r.probe?.error || '未连通'), 'err');
+      } finally { this.busyProbeId = null; }
+    },
+    async probeAllProviders() {
+      this.busyProbeAll = true;
+      try {
+        const r = await this.api('/api/providers/probe_all', {});
+        await this.poll();
+        const okCnt = (r.results || []).filter(x => x.ok).length;
+        this.notify(`全量真检测完成：${okCnt}/${(r.results || []).length} 个渠道已真正接通`, okCnt > 0 ? 'ok' : 'warn');
+      } finally { this.busyProbeAll = false; }
+    },
+    async toggleProvider(id, enabled) {
+      await this.api('/api/providers/toggle', { id, enabled });
+      this.poll();
+    },
+    async deleteProvider(id) {
+      await this.api('/api/providers/delete', { id });
+      this.notify('已删除该模型渠道', 'info');
+      this.poll();
+    },
+    async moveProvider(kind, idx, delta) {
+      const arr = (kind === 'image' ? [...this.imageProviders] : [...this.chatProviders]);
+      const target = idx + delta;
+      if (target < 0 || target >= arr.length) return;
+      const tmp = arr[idx]; arr[idx] = arr[target]; arr[target] = tmp;
+      await this.api('/api/providers/reorder', { ids: arr.map(x => x.id) });
+      this.poll();
+    },
+    async saveRouting(strategy, autoProbeFailed) {
+      await this.api('/api/providers/routing', { strategy, auto_probe_failed: autoProbeFailed });
+      this.notify('路由策略已更新', 'ok');
+      this.poll();
+    },
+    providerStatusBadge(p) {
+      if (!p.enabled) return 'badge-ghost';
+      if (p.cooldown_remaining_s > 0) return 'badge-warning';
+      if (p.status === 'healthy') return 'badge-success';
+      if (p.status === 'degraded') return 'badge-warning badge-outline';
+      if (p.status === 'unhealthy') return 'badge-error';
+      return 'badge-ghost';
+    },
+    providerStatusText(p) {
+      if (!p.enabled) return '已禁用';
+      if (p.cooldown_remaining_s > 0) return `⏳ 冷却中 ${p.cooldown_remaining_s}s`;
+      if (p.status === 'healthy') return `🟢 已真连上 · ${p.last_latency_ms || 0}ms`;
+      if (p.status === 'degraded') return `🟡 已连上(偏弱) · ${p.last_latency_ms || 0}ms`;
+      if (p.status === 'unhealthy') return '🔴 未连通';
+      return '⚪ 待检测';
+    },
+
+    async toggleMasterSwitch() {
+      if (!this.state.readiness.ready) {
+        this.notify(this.state.readiness.missing[0], 'warn');
+        this.view = !this.state.readiness.llm_ready ? 'providers' : (!this.state.readiness.persona_ready ? 'persona' : 'photos');
+        return;
+      }
+      const r = await this.api('/api/master_switch', { enabled: !this.state.auto_enabled });
+      if (!r.ok) { this.notify(r.error, 'warn'); return; }
+      this.notify(r.auto_enabled ? '已开启全自动多线值守' : '已暂停自动聊天', 'ok');
+      this.poll();
+    },
+    async unlockAndGoChat() {
+      await this.api('/api/master_switch', { enabled: true });
+      this.notify('准入达标，已自动开启微信分身！', 'ok');
+      await this.poll();
+      this.view = 'chat';
+    },
+    async setExitPolicy(val) { await this.api('/api/exit_policy', { exit_on_close: val }); },
+    async confirmShutdown() {
+      await this.api('/api/shutdown', {});
+      document.body.innerHTML = '<div class="h-screen flex flex-col items-center justify-center gap-2"><h2 class="text-xl font-bold">✅ Twin 后台已安全退出</h2><p class="text-sm opacity-60">现在可以关闭此窗口。</p></div>';
+    },
+
+    selectContact(wxid) {
+      this.curWxid = wxid;
+      const c = this.state.contacts.find(x => x.wxid === wxid);
+      if (c) {
+        this.dossierForm = {
+          persona_portrait: c.persona_portrait || '',
+          goal_expectation: c.goal_expectation || '',
+          chat_playbook: c.chat_playbook || '',
+          allow_proactive: c.allow_proactive ? 1 : 0,
+          weekly_proactive_max: c.weekly_proactive_max ?? 2,
+          when_to_proactive: c.when_to_proactive || '',
+          when_not_proactive: c.when_not_proactive || '',
+          photo_rule: c.photo_rule || '',
+        };
+      }
+      this.poll();
+    },
+    async saveDossier() {
+      if (!this.curWxid) return;
+      await this.api('/api/contact/update', { wxid: this.curWxid, ...this.dossierForm });
+      this.notify('专属设置已保存', 'ok');
+      this.poll();
+    },
+    async reanalyzeContact() {
+      if (!this.curWxid) return;
+      this.busyReanalyze = true;
+      try {
+        const r = await this.api('/api/contact/add', { target: this.curWxid, goal_expectation: this.dossierForm.goal_expectation });
+        await this.poll();
+        if (r.ok && r.contact) { this.selectContact(r.contact.wxid); this.notify('已完成画像重分析与预期校验', 'ok'); }
+      } finally { this.busyReanalyze = false; }
+    },
+    async removeContact() {
+      if (!this.curWxid) return;
+      await this.api('/api/contact/remove', { wxid: this.curWxid });
+      this.curWxid = ''; this.notify('已移出列表', 'info'); this.poll();
+    },
+
+    openAddContact() { this.wxRecentDays = 30; this.$refs.addContactModal.showModal(); this.searchWxContacts(false); },
+    async searchWxContacts(forceRefresh=false) {
+      this.busySearchWx = true;
+      try {
+        const rd = this.wxSearchKw.trim() ? 0 : this.wxRecentDays;
+        const r = await this.api(`/api/wx_contacts?q=${encodeURIComponent(this.wxSearchKw)}&limit=100&recent_days=${rd}&refresh=${forceRefresh?1:0}`);
+        this.wxSearchItems = r.items || [];
+        this.wxTotalCount = r.total_contacts || this.wxSearchItems.length;
+        this.wxRecent30Count = r.recent_30d_count ?? this.wxSearchItems.length;
+        this.wxRecent7Count = r.recent_7d_count ?? 0;
+      } finally { this.busySearchWx = false; }
+    },
+    async confirmAddContact() {
+      const target = this.addContactForm.target || this.wxSearchKw.trim();
+      if (!target) { this.notify('请先点击选择一位微信好友', 'warn'); return; }
+      this.busyAddContact = true;
+      try {
+        const r = await this.api('/api/contact/add', {
+          target,
+          goal_expectation: this.addContactForm.goal_expectation,
+          background: this.addContactForm.background,
+        });
+        if (!r.ok) { this.notify(r.error || '添加失败', 'err'); return; }
+        this.$refs.addContactModal.close();
+        await this.poll();
+        this.selectContact(r.contact.wxid);
+        this.notify(`已纳入「${r.contact.label}」并完成建档！`, 'ok');
+      } finally { this.busyAddContact = false; }
+    },
+
+    async toggleTakeover(wxid, on) { await this.api('/api/takeover', { wxid, takeover: on }); this.notify(on ? '已切换本人接管' : '已恢复自动回复', 'ok'); this.poll(); },
+    async sendProactive(wxid) {
+      this.notify('正在生成单句推进消息...', 'info');
+      const r = await this.api('/api/proactive', { wxid });
+      if (r.status === 'sent') this.notify('已发出：' + (r.sent_bubbles||[]).join(' '), 'ok');
+      else this.notify(r.error || ('状态: ' + r.status), 'warn');
+      this.poll();
+    },
+    async flushContact(wxid) { await this.api('/api/flush', { wxid }); this.poll(); },
+    async solveFactAlert(id) {
+      const v = (document.getElementById('fa_'+id)?.value || '').trim();
+      if (!v) return;
+      await this.api('/api/alert/fact', { alert_id: id, answer: v });
+      this.notify('已补入事实库并自动回复', 'ok'); this.poll();
+    },
+    async sendAlertDraft(id) {
+      const v = (document.getElementById('dr_'+id)?.value || '').trim();
+      if (!v) return;
+      await this.api('/api/alert/send', { alert_id: id, text: v });
+      this.notify('已发出确认回复', 'ok'); this.poll();
+    },
+    async dismissAlert(id) { await this.api('/api/alert/dismiss', { alert_id: id }); this.poll(); },
+    async runDailyReview() { this.notify('正在多线横向复盘...', 'info'); await this.api('/api/review', {}); this.notify('多线复盘完成', 'ok'); this.poll(); },
+
+    async runRehearse() {
+      if (!this.rehearseWxid || !this.rehearseMsg.trim()) { this.notify('请先选择好友并输入模拟消息', 'warn'); return; }
+      this.busyRehearse = true;
+      try { this.rehearseRes = await this.api('/api/chat/rehearse', { wxid: this.rehearseWxid, message: this.rehearseMsg.trim() }); }
+      finally { this.busyRehearse = false; }
+    },
+
+    catLabel(c) { return { food:'🍜美食', scenery:'🌆风景', hobby:'🎸兴趣', funny:'😂槽点' }[c] || c; },
+    stageLabel(s) {
+      return { icebreak:'破冰', attraction:'建立吸引', comfort:'升温舒适', ready_to_meet:'🔥准邀约', warm_hold:'保温', archived:'已止损' }[s] || s || '破冰';
+    },
+    stageBadge(s) {
+      return { icebreak:'badge-info badge-outline', attraction:'badge-primary', comfort:'badge-secondary', ready_to_meet:'badge-success', warm_hold:'badge-warning badge-outline', archived:'badge-error badge-outline' }[s] || 'badge-ghost';
+    },
+    fmtTime(ts) { return new Date(ts * 1000).toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }); },
+    mcpJsonText() {
+      return JSON.stringify({ mcpServers: { 'wechat-twin': { command: this.state.python_exe, args: ['-m', 'twin', 'mcp'], cwd: this.state.root_dir } } }, null, 2);
+    },
+    copyMcpJson() { navigator.clipboard.writeText(this.mcpJsonText()); this.notify('已复制 MCP 配置', 'ok'); },
+  };
+}
+</script>
+</body>
+</html>

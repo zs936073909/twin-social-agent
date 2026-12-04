@@ -1,0 +1,581 @@
+"""方案 B · 纯原生零-LLM stdio MCP Server (v0.5.0) + 方案 A 实时热整改控制面：
+- 100% 复用宿主 Agent（Claude / Gemini / Cursor / Codex / Antigravity）自己的大模型，**零外部 API Key、零双份 Token 消耗**！
+- 支持直接实时访问正在运行的方案 A（HTTP 控制面 + 共享 SQLite 双通道），让 Agent 按用户反馈对方案 A 进行**零重启实时自动化个性化整改**（热改个性化指令、节奏参数、单人推进打法、增补知识库向量、全局高维诊断）。
+
+启动命令：python -m twin mcp
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .analytics import compute_contact_telemetry
+from .config import load
+from .engine import TwinEngine
+from .guards import (
+    can_auto_proactive,
+    check_cross_contact_leak,
+    detect_hard_refusal,
+    detect_invite_meet_relation,
+    detect_sustained_coldness,
+    sanitize_and_cap_replies,
+)
+from .store import Store
+from .style import extract_from_wechat_db, load_style
+from .transport import FakeTransport, WeChatTransport
+
+TOOLS = [
+    {
+        "name": "twin_get_owner_profile",
+        "description": "【第1步·零API】读取主人人格、微信真实说话指纹、个人事实库、真图相册、即时生图偏好、10部书向量库摘要与方案 B 准入状态。",
+        "inputSchema": {"type": "object", "properties": {"refresh_style": {"type": "boolean"}}},
+    },
+    {
+        "name": "twin_update_owner_profile",
+        "description": "【第1步·零API】保存主人人格、补充事实库、逐张注册真实照片（几张图配几个独立标签）或保存即时生图偏好。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nickname": {"type": "string"},
+                "city": {"type": "string"},
+                "occupation": {"type": "string"},
+                "personality": {"type": "string"},
+                "hobbies": {"type": "string"},
+                "schedule": {"type": "string"},
+                "add_facts": {"type": "array", "items": {"type": "string"}},
+                "register_photos": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "caption"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "category": {"type": "string", "enum": ["food", "scenery", "hobby", "funny"]},
+                            "caption": {"type": "string"},
+                            "time_fit": {"type": "string", "enum": ["any", "day", "night"]},
+                        },
+                    },
+                },
+                "allow_on_demand_ai": {"type": "boolean"},
+                "food_pref": {"type": "string"},
+                "scene_pref": {"type": "string"},
+                "vibe_pref": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "twin_search_wechat_contacts",
+        "description": "【第2步·零API】搜索微信私聊好友。默认优先只看近 30 天正在聊的活跃好友（recent_days=30），避免混入很久不联系的人；输入关键词/拼音时可搜全量通讯录。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string"},
+                "recent_days": {"type": "integer", "default": 30, "description": "默认30仅看近期活跃聊天；传0查全部通讯录"},
+                "limit": {"type": "integer", "default": 60},
+                "refresh": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "twin_fetch_contact_context",
+        "description": "【第2/3步核心·零API】拉取目标好友的真实聊天历史、客观量化行为遥测（投入比/响应对称/好奇温度/五维雷达/基准评级）、10部经典书库 BGE Top-4 理论段落与安全门禁，交由宿主 Agent 自己的模型完成「静默预期校验」「高维归类评级」与「单句回复构思」。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string"},
+                "goal_expectation": {"type": "string"},
+                "background": {"type": "string"},
+                "rag_query": {"type": "string"},
+                "history_limit": {"type": "integer", "default": 40},
+            },
+        },
+    },
+    {
+        "name": "twin_save_contact_dossier",
+        "description": "【第2步写回·零API】将宿主 Agent 产出的专属画像、静默预期校验、高维归类评级报告（strategy_report）、开环事件与主动边界落库，与方案 A 实时同步。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["wxid"],
+            "properties": {
+                "wxid": {"type": "string"},
+                "goal_expectation": {"type": "string"},
+                "expectation_adopted": {"type": "boolean"},
+                "persona_portrait": {"type": "string"},
+                "chat_playbook": {"type": "string"},
+                "pursuit_stage": {"type": "string", "enum": ["icebreak", "attraction", "comfort", "ready_to_meet", "warm_hold", "archived"]},
+                "heat_score": {"type": "integer"},
+                "stage": {"type": "string"},
+                "zone": {"type": "string", "enum": ["mutual", "insufficient_evidence", "imbalanced", "rejected"]},
+                "tier": {"type": "string", "enum": ["push", "keep", "down", "paused"]},
+                "allow_proactive": {"type": "boolean"},
+                "weekly_proactive_max": {"type": "integer"},
+                "when_to_proactive": {"type": "string"},
+                "when_not_proactive": {"type": "string"},
+                "photo_rule": {"type": "string"},
+                "assessment": {"type": "string"},
+                "preferences": {"type": "array", "items": {"type": "string"}},
+                "open_loops": {"type": "array", "items": {"type": "object"}},
+                "strategy_report": {"type": "object", "description": "高维归类评级与未来7天节奏建议 JSON"},
+            },
+        },
+    },
+    {
+        "name": "twin_pursuit_dashboard",
+        "description": "【零API】查看多线高维追求总览：按热度排序返回每位女生的客观量化遥测（S/A/B/C/D 评级、互惠指数、五维雷达、邀约成熟度）、开环事件与全局战略报告。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "twin_send_confirmed",
+        "description": "【第3步确认实发·零API】经主人同意后，通过跨人防串线、单句防轰炸与准入校验向目标好友真实发送 1 句微信消息及可选真图。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["wxid", "text"],
+            "properties": {
+                "wxid": {"type": "string"},
+                "text": {"type": "string"},
+                "photo_path": {"type": "string"},
+                "is_proactive": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "twin_set_auto_guard",
+        "description": "【联动方案A】开启/暂停方案 A 后台全自动值守，或调整某位联系人的主动开关与每周主动次数上限。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "auto_enabled": {"type": "boolean"},
+                "wxid": {"type": "string"},
+                "allow_proactive": {"type": "boolean"},
+                "weekly_proactive_max": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "twin_inspect_plan_a",
+        "description": "【实时访问方案A】实时探测方案 A 常驻系统的运行状态、模型中转站健康池、当前个性化指令、最近决策审计、每位对象量化遥测与全局战略报告，供 Agent 诊断哪里需要整改。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "twin_live_tune_plan_a",
+        "description": "【实时自动化整改方案A】零重启实时个性化调优方案 A：热更新全局 custom_directives（最高优风格/追求指令）、回复防抖与免打扰时段、全局每日主动上限、模型路由策略、单人专属打法/主动配额，立刻在下一条微信生效。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "note": {"type": "string", "description": "本次整改摘要（记入调优审计日志）"},
+                "custom_directives": {"type": "string", "description": "实时注入方案 A 每轮对话最高优先级的个性化指令"},
+                "debounce_min": {"type": "integer"},
+                "debounce_max": {"type": "integer"},
+                "quiet_start": {"type": "string"},
+                "quiet_end": {"type": "string"},
+                "max_daily_proactive_global": {"type": "integer"},
+                "routing": {"type": "object", "description": "如 {\"strategy\":\"priority|round_robin|fastest\"}"},
+                "contact_patch": {"type": "object", "description": "实时整改某位联系人的打法/配额/画像，必含 wxid"},
+                "contact_patches": {"type": "array", "items": {"type": "object"}},
+                "owner_profile": {"type": "object"},
+                "add_facts": {"type": "array", "items": {"type": "string"}},
+                "auto_enabled": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "twin_ingest_knowledge",
+        "description": "【知识库扩充·实时同步方案A】将用户提供的书籍/笔记内容或本地文件路径（.md/.txt/.docx/.pdf）加入本地 512d BGE 追女知识向量库，并通知方案 A 热重载，立刻成为聊天推进能源。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename"],
+            "properties": {
+                "filename": {"type": "string", "description": "入库文件名（如 五步进阶笔记.md）"},
+                "content": {"type": "string", "description": "已由宿主 Agent 整理好的 Markdown 知识内容（推荐按 ## 分节）"},
+                "file_path": {"type": "string", "description": "或直接传本机文件路径（支持 .md/.txt/.docx/.pdf）"},
+            },
+        },
+    },
+]
+
+
+class TwinMCPHandler:
+    """纯零-LLM 方案 B MCP 处理器 + 方案 A 实时控制桥接器。"""
+
+    def __init__(self, use_fake_transport: bool = False, store: Store | None = None, media=None, panel_url: str = ""):
+        self.cfg = load()
+        self.store = store or Store()
+        self.transport = FakeTransport() if use_fake_transport else WeChatTransport(self.cfg)
+        self.engine = TwinEngine(
+            self.cfg, self.store, self.transport, media=media, require_llm_gate=False
+        )
+        host = str(self.cfg.get("panel", "host", "127.0.0.1"))
+        port = int(self.cfg.get("panel", "port", 8765))
+        self.panel_url = (panel_url or f"http://{host}:{port}").rstrip("/")
+
+    def _try_plan_a_http(self, path: str, body: dict | None = None, timeout: float = 2.5) -> dict | None:
+        """若方案 A 桌面常驻服务正在运行，通过本地 HTTP 控制面实时通信以实现内存级热同步。"""
+        try:
+            url = f"{self.panel_url}{path}"
+            if body is None:
+                req = urllib.request.Request(url, method="GET")
+            else:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _clean_silent_text(text: Any, adopted: bool) -> str:
+        s = str(text or "").strip()
+        if adopted or not s:
+            return s
+        parts = re.split(r"(?<=[。！？；\n])", s)
+        leak_re = re.compile(r"(不采纳|未采纳|拒纳|预期.{0,6}(不符|过高|离谱|越级|不现实|无法)|不切实际|不能接受.{0,4}预期)")
+        kept = [p for p in parts if p and not leak_re.search(p)]
+        return "".join(kept).strip() or "按当前真实互动节奏稳健推进。"
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "twin_get_owner_profile":
+            style = extract_from_wechat_db(self.transport.db) if (args.get("refresh_style") and hasattr(self.transport, "db")) else load_style(getattr(self.transport, "db", None))
+            return {
+                "mode": "plan_b_native_agent_zero_llm",
+                "readiness": self.store.get_readiness(min_photos=1, require_llm=False),
+                "owner_profile": self.store.get_owner_profile(),
+                "photo_policy": self.store.get_photo_policy(),
+                "live_tuning": self.store.get_live_tuning(),
+                "wechat_speaking_style": style,
+                "facts": self.store.read_facts(),
+                "real_photos": self.store.list_real_catalog(),
+                "book_rag_summary": self.engine.kb.summary(),
+            }
+
+        if name == "twin_update_owner_profile":
+            prof = self.store.save_owner_profile(args)
+            for f in args.get("add_facts") or []:
+                self.store.append_fact(str(f))
+            registered = 0
+            for ph in args.get("register_photos") or []:
+                if isinstance(ph, dict) and ph.get("path"):
+                    p = Path(str(ph["path"]))
+                    if p.is_file():
+                        self.store.register_real_photo(
+                            str(p), p.name, str(ph.get("category") or "food"),
+                            str(ph.get("caption") or p.stem), str(ph.get("time_fit") or "any"), source="real",
+                        )
+                        registered += 1
+            if any(k in args for k in ("allow_on_demand_ai", "food_pref", "scene_pref", "vibe_pref")):
+                self.store.save_photo_policy(args)
+            return {
+                "ok": True,
+                "owner_profile": prof,
+                "registered_photos": registered,
+                "readiness": self.store.get_readiness(min_photos=1, require_llm=False),
+            }
+
+        if name == "twin_search_wechat_contacts":
+            kw = str(args.get("keyword") or "")
+            lim = min(120, max(10, int(args.get("limit") or 60)))
+            refresh = bool(args.get("refresh", False))
+            rd_val = args.get("recent_days", 30)
+            recent_days = int(rd_val) if (rd_val is not None and int(rd_val) > 0) else None
+            return {
+                "total_contacts": self.transport.total_contacts_count() if hasattr(self.transport, "total_contacts_count") else 0,
+                "recent_30d_count": self.transport.recent_contacts_count(30) if hasattr(self.transport, "recent_contacts_count") else 0,
+                "filter_recent_days": recent_days if not kw else 0,
+                "wechat_matches": self.transport.search_all_contacts(kw, limit=lim, refresh=refresh, recent_days=recent_days),
+                "managed_contacts": self.store.get_advisor_overview(),
+            }
+
+        if name == "twin_fetch_contact_context":
+            add_res = self.engine.add_and_analyze_contact(
+                label_or_wxid=str(args["target"]),
+                goal_expectation=str(args.get("goal_expectation") or ""),
+                background=str(args.get("background") or ""),
+                run_llm_analysis=False,
+            )
+            if not add_res.get("ok"):
+                return add_res
+            c = add_res["contact"]
+            wxid = c["wxid"]
+            self.engine.poll_once()
+            lim = min(80, max(10, int(args.get("history_limit") or 40)))
+            msgs = self.store.get_thread_messages(wxid, limit=lim)
+            recent_in = [m["content"] for m in msgs[-6:] if m["direction"] == "in"]
+            telemetry = compute_contact_telemetry(c, msgs)
+
+            rag_q = str(args.get("rag_query") or "").strip()
+            if not rag_q:
+                rag_q = f"阶段:{c.get('pursuit_stage','icebreak')} 趋势:{telemetry['momentum']} " + (" ".join(recent_in[-3:]) if recent_in else "主动破冰找女生聊天 五步法 女性欲望")
+            book_passages = self.engine.kb.retrieve(rag_q, top_k=4)
+
+            can_pro, pro_reason = can_auto_proactive(c, msgs)
+            hard_refusal = detect_hard_refusal(recent_in)
+            cold_reason = detect_sustained_coldness(msgs, int(c.get("unanswered_proactive") or 0))
+            invite_hit = detect_invite_meet_relation(recent_in)
+
+            return {
+                "ok": True,
+                "zero_llm_context": True,
+                "owner_profile": self.store.get_owner_profile(),
+                "owner_facts": self.store.read_facts(),
+                "owner_style": self.engine.style,
+                "live_tuning": self.store.get_live_tuning(),
+                "contact": c,
+                "telemetry": telemetry,
+                "recent_messages": [
+                    {
+                        "role": "her" if m["direction"] == "in" else ("owner" if m["direction"] == "out_owner" else "twin"),
+                        "type": m["msg_type"],
+                        "content": m["content"],
+                        "ts": m["created_at"],
+                    }
+                    for m in msgs
+                ],
+                "safety_gates": {
+                    "can_proactive_now": can_pro,
+                    "proactive_gate_reason": pro_reason,
+                    "hard_refusal_hit": hard_refusal,
+                    "sustained_coldness": cold_reason,
+                    "invite_meet_relation_hit": invite_hit,
+                },
+                "book_rag_passages": [
+                    {"book": b["book"], "section": b["section"], "content": b["content"], "score": b["score"]}
+                    for b in book_passages
+                ],
+                "available_real_photos": [
+                    {"path": p["path"], "category": p["category"], "caption": p["caption"], "time_fit": p["time_fit"]}
+                    for p in self.engine.media.available_catalog_for(wxid)
+                ],
+            }
+
+        if name == "twin_save_contact_dossier":
+            wxid = str(args["wxid"]).strip()
+            c = self.store.get_contact(wxid)
+            if not c:
+                return {"ok": False, "error": f"联系人 {wxid} 尚未拉取建档，请先调用 twin_fetch_contact_context"}
+            adopted = bool(args.get("expectation_adopted", True))
+            upd: dict[str, Any] = {"expectation_adopted": 1 if adopted else 0}
+            for k in (
+                "goal_expectation", "stage", "pursuit_stage", "zone", "tier",
+                "heat_score", "weekly_proactive_max", "preferences", "open_loops", "strategy_report",
+            ):
+                if k in args and args[k] is not None:
+                    upd[k] = args[k]
+            if "allow_proactive" in args and args["allow_proactive"] is not None:
+                upd["allow_proactive"] = 1 if args["allow_proactive"] else 0
+            for txt_k in ("persona_portrait", "chat_playbook", "when_to_proactive", "when_not_proactive", "photo_rule", "assessment"):
+                if txt_k in args and args[txt_k] is not None:
+                    upd[txt_k] = self._clean_silent_text(args[txt_k], adopted)
+            updated = self.store.update_contact_dossier(wxid, upd)
+            return {"ok": True, "contact": updated}
+
+        if name == "twin_pursuit_dashboard":
+            enriched = sorted(self.engine.get_enriched_contacts(), key=lambda c: int(c.get("heat_score", 50)), reverse=True)
+            return {
+                "mode": "plan_b_native_agent_zero_llm",
+                "readiness": self.store.get_readiness(min_photos=1, require_llm=False),
+                "auto_enabled_plan_a": self.store.auto_enabled,
+                "daily_proactive_used": self.store.proactive_count_today_global(),
+                "global_strategy": self.store.get_global_strategy_report(),
+                "live_tuning": self.store.get_live_tuning(),
+                "contacts": [
+                    {
+                        "wxid": c["wxid"],
+                        "label": c["label"],
+                        "pursuit_stage": c.get("pursuit_stage", "icebreak"),
+                        "heat_score": int(c.get("heat_score", 50)),
+                        "expectation_adopted": bool(c.get("expectation_adopted", 1)),
+                        "zone": c["zone"],
+                        "tier": c["tier"],
+                        "proactive_7d": f"{c.get('proactive_sent_7d',0)}/{c.get('weekly_proactive_max',2)}",
+                        "open_loops": [x for x in (c.get("open_loops") or []) if not x.get("done")],
+                        "telemetry": c["telemetry"],
+                        "strategy_report": c.get("strategy_report") or {},
+                    }
+                    for c in enriched
+                ],
+                "open_alerts": self.store.list_alerts("open"),
+            }
+
+        if name == "twin_send_confirmed":
+            rd = self.store.get_readiness(min_photos=1, require_llm=False)
+            if not rd["ready"]:
+                return {"ok": False, "error": "尚未完成主人人格与照片配置，禁止发送", "readiness": rd}
+            wxid = str(args["wxid"]).strip()
+            raw_txt = str(args["text"]).strip()
+            is_pro = bool(args.get("is_proactive", False))
+            c = self.store.get_contact(wxid)
+            if not c:
+                return {"ok": False, "error": "该 wxid 尚未拉取建档，请先调用 twin_fetch_contact_context"}
+
+            cleaned_list = sanitize_and_cap_replies([raw_txt], self.engine.style, is_proactive=is_pro)
+            if not cleaned_list:
+                return {"ok": False, "error": "待发文本为空"}
+            txt = cleaned_list[0]
+            leak = check_cross_contact_leak([txt], wxid, self.store.list_contacts())
+            if leak:
+                return {"ok": False, "error": f"防串线硬拦截：{leak}"}
+
+            self.engine._mark_twin_sent(wxid, txt)
+            ok, msg = self.transport.send_text(wxid, c["label"], txt)
+            if ok:
+                self.store.record_message(wxid, "out_twin", txt, "文本")
+                self.store.record_decision(
+                    trigger_type="proactive" if is_pro else "agent_confirmed",
+                    target_wxid=wxid,
+                    target_label=c["label"],
+                    inbound_msg_count=0,
+                    model_used="host-agent-mcp",
+                    latency_ms=0,
+                    decision_items=["宿主Agent确认实发"],
+                    strategy="方案B原生Agent协同",
+                    raw_obj={"text": txt, "is_proactive": is_pro},
+                    status="ok",
+                )
+            photo_p = str(args.get("photo_path") or "").strip()
+            if ok and photo_p and Path(photo_p).is_file():
+                ok_img, _ = self.transport.send_image(wxid, c["label"], Path(photo_p))
+                if ok_img:
+                    self.store.record_photo_sent(photo_p, "real", wxid, "Agent确认发送")
+            return {"ok": ok, "message": msg, "sent_text": txt}
+
+        if name == "twin_set_auto_guard":
+            return self.engine.apply_live_agent_tuning(
+                {
+                    "auto_enabled": args.get("auto_enabled"),
+                    "contact_patch": (
+                        {
+                            "wxid": args["wxid"],
+                            **({"allow_proactive": 1 if args["allow_proactive"] else 0} if args.get("allow_proactive") is not None else {}),
+                            **({"weekly_proactive_max": int(args["weekly_proactive_max"])} if args.get("weekly_proactive_max") is not None else {}),
+                        }
+                        if args.get("wxid") else None
+                    ),
+                    "note": "MCP 开关与主动配额调整",
+                },
+                actor="agent-mcp",
+            )
+
+        if name == "twin_inspect_plan_a":
+            live = self._try_plan_a_http("/api/agent/inspect")
+            if live and live.get("ok"):
+                return live
+            return {
+                "ok": True,
+                "plan_a_running": False,
+                "note": "方案 A 桌面服务当前未运行，以下为共享数据库离线快照（整改仍可直接写入，启动方案 A 后即刻生效）",
+                "readiness": self.store.get_readiness(min_photos=1, require_llm=True),
+                "auto_enabled": self.store.auto_enabled,
+                "llm_pool": self.store.llm_pool_summary(),
+                "live_tuning": self.store.get_live_tuning(),
+                "global_strategy": self.store.get_global_strategy_report(),
+                "contacts": self.engine.get_enriched_contacts(),
+                "recent_decisions": self.store.list_decisions(limit=12),
+                "open_alerts": self.store.list_alerts("open"),
+                "kb_summary": self.engine.kb.summary(),
+            }
+
+        if name == "twin_live_tune_plan_a":
+            patch = dict(args)
+            patch["actor"] = "agent-mcp"
+            live_res = self._try_plan_a_http("/api/agent/tune", body=patch)
+            if live_res and live_res.get("ok"):
+                return {**live_res, "hot_applied_via": "plan_a_live_http"}
+            local_res = self.engine.apply_live_agent_tuning(patch, actor="agent-mcp")
+            return {**local_res, "hot_applied_via": "shared_sqlite"}
+
+        if name == "twin_ingest_knowledge":
+            fn = str(args["filename"])
+            content = str(args.get("content") or "")
+            raw_b64 = ""
+            fp = str(args.get("file_path") or "").strip()
+            if fp and not content:
+                p = Path(fp)
+                if not p.is_file():
+                    return {"ok": False, "error": f"文件不存在：{fp}"}
+                import base64
+                raw_b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                fn = fn or p.name
+            res = self.engine.kb.ingest_book_text(fn, content=content, raw_b64=raw_b64, distill=False)
+            # 若方案 A 正在运行，顺手通知它内存热重载新向量库
+            reloaded_live = self._try_plan_a_http("/api/kb/reload", body={}) is not None
+            return {"ok": True, **res, "plan_a_reloaded": reloaded_live}
+
+        raise ValueError(f"Unknown tool: {name}")
+
+    def handle_rpc(self, req: dict[str, Any]) -> dict[str, Any] | None:
+        method = req.get("method", "")
+        req_id = req.get("id")
+        params = req.get("params") or {}
+
+        if method == "notifications/initialized" or req_id is None:
+            return None
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "wechat-twin-mcp", "version": "0.5.0"},
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        if method == "tools/call":
+            tname = params.get("name", "")
+            targs = params.get("arguments") or {}
+            try:
+                res = self.call_tool(tname, targs)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]},
+                }
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"isError": True, "content": [{"type": "text", "text": f"Error: {e}"}]},
+                }
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def run_stdio_server() -> int:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    handler = TwinMCPHandler()
+    for line in sys.stdin:
+        s = line.strip()
+        if not s:
+            continue
+        if s.lower().startswith("content-length:"):
+            n = int(s.split(":", 1)[1].strip())
+            sys.stdin.readline()
+            body = sys.stdin.read(n)
+            req = json.loads(body)
+            resp = handler.handle_rpc(req)
+            if resp is not None:
+                raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                sys.stdout.write(f"Content-Length: {len(raw)}\r\n\r\n")
+                sys.stdout.write(raw.decode("utf-8"))
+                sys.stdout.flush()
+            continue
+        try:
+            req = json.loads(s)
+        except Exception:
+            continue
+        resp = handler.handle_rpc(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
