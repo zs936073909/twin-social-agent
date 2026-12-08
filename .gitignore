@@ -16,7 +16,10 @@ data/*.sqlite3*
 data/*.db*
 data/facts.md
 data/style.json
+data/style_profile.json
 data/twin.pid
+data/panel.token
+data/.secret_key
 data/logs/
 data/book_rag_cache.npz
 data/book_rag_meta.json

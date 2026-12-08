@@ -9,12 +9,13 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 from .analytics import compute_contact_telemetry
-from .config import load
+from .config import DATA, load
 from .engine import TwinEngine
 from .guards import (
     can_auto_proactive,
@@ -23,10 +24,13 @@ from .guards import (
     detect_invite_meet_relation,
     detect_sustained_coldness,
     sanitize_and_cap_replies,
+    text_redundancy,
 )
 from .store import Store
 from .style import extract_from_wechat_db, load_style
 from .transport import FakeTransport, WeChatTransport
+
+SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 TOOLS = [
     {
@@ -131,7 +135,7 @@ TOOLS = [
     },
     {
         "name": "twin_send_confirmed",
-        "description": "【第3步确认实发·零API】经主人同意后，通过跨人防串线、单句防轰炸与准入校验向目标好友真实发送 1 句微信消息及可选真图。",
+        "description": "【第3步确认实发·零API】经主人同意后真实发送 1 句微信消息及可选真图。与方案 A 同构的硬闸门全部生效：明确拒绝停机、持续冷淡停机、邀约/见面/关系确认必须本人处理、人工接管静默期、免打扰时段、36h 防追发、周配额与全局日配额、跨人防串线、单气泡裁剪、复读拦截；照片仅限已登记的真实相册。",
         "inputSchema": {
             "type": "object",
             "required": ["wxid", "text"],
@@ -212,18 +216,39 @@ class TwinMCPHandler:
         host = str(self.cfg.get("panel", "host", "127.0.0.1"))
         port = int(self.cfg.get("panel", "port", 8765))
         self.panel_url = (panel_url or f"http://{host}:{port}").rstrip("/")
+        self._panel_token = self._load_panel_token()
+
+    @staticmethod
+    def _load_panel_token() -> str:
+        """读取方案 A 控制台鉴权令牌（config.toml 优先，其次本地持久化文件）。"""
+        try:
+            cfg = load()
+            tok = str(cfg.get("panel", "token", "") or "").strip()
+            if tok:
+                return tok
+        except Exception:
+            pass
+        try:
+            f = DATA / "panel.token"
+            if f.is_file():
+                return f.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+        return ""
 
     def _try_plan_a_http(self, path: str, body: dict | None = None, timeout: float = 2.5) -> dict | None:
         """若方案 A 桌面常驻服务正在运行，通过本地 HTTP 控制面实时通信以实现内存级热同步。"""
         try:
             url = f"{self.panel_url}{path}"
+            headers = {"X-Twin-Token": self._panel_token} if self._panel_token else {}
             if body is None:
-                req = urllib.request.Request(url, method="GET")
+                req = urllib.request.Request(url, headers=headers, method="GET")
             else:
+                headers["Content-Type"] = "application/json"
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers=headers,
                     method="POST",
                 )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -243,7 +268,8 @@ class TwinMCPHandler:
 
     def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "twin_get_owner_profile":
-            style = extract_from_wechat_db(self.transport.db) if (args.get("refresh_style") and hasattr(self.transport, "db")) else load_style(getattr(self.transport, "db", None))
+            wl = {c["wxid"] for c in self.store.list_contacts()}
+            style = extract_from_wechat_db(self.transport.db, whitelist_wxids=wl) if (args.get("refresh_style") and hasattr(self.transport, "db")) else load_style(getattr(self.transport, "db", None), whitelist_wxids=wl)
             return {
                 "mode": "plan_b_native_agent_zero_llm",
                 "readiness": self.store.get_readiness(min_photos=1, require_llm=False),
@@ -252,7 +278,7 @@ class TwinMCPHandler:
                 "live_tuning": self.store.get_live_tuning(),
                 "wechat_speaking_style": style,
                 "facts": self.store.read_facts(),
-                "real_photos": self.store.list_real_catalog(),
+                "real_photos": self.store.list_real_catalog(only_real=True),
                 "book_rag_summary": self.engine.kb.summary(),
             }
 
@@ -415,18 +441,99 @@ class TwinMCPHandler:
             if not c:
                 return {"ok": False, "error": "该 wxid 尚未拉取建档，请先调用 twin_fetch_contact_context"}
 
+            # —— 与方案 A 完全同构的硬底线闸门：代发通道不允许绕过任何一条 ——
+            if c.get("stopped"):
+                return {
+                    "ok": False,
+                    "error": "该联系人已触发停止条件（明确拒绝/持续冷淡），禁止再发",
+                    "stopped_reason": c.get("takeover_reason") or "",
+                }
+            if float(c.get("takeover_until") or 0) > time.time():
+                return {
+                    "ok": False,
+                    "error": "该联系人处于人工接管静默期，禁止自动代发",
+                    "takeover_until": c.get("takeover_until"),
+                }
+
+            thread_msgs = self.store.get_thread_messages(
+                wxid, limit=int(self.cfg.get("advisor", "history_window", 36))
+            )
+            recent_in = [m["content"] for m in thread_msgs[-6:] if m.get("direction") == "in"]
+
+            hard_no = detect_hard_refusal(recent_in)
+            if hard_no:
+                self.store.mark_stopped(wxid, True, f"对方明确拒绝：「{hard_no}」")
+                aid = self.store.create_alert(
+                    wxid=wxid,
+                    label=c["label"],
+                    kind="rejected_cold",
+                    summary=f"对方发出明确拒绝信号（{hard_no}），已立即停止自动回复与主动联系。",
+                    trigger_messages="\n".join(recent_in),
+                )
+                return {"ok": False, "error": f"检测到对方明确拒绝（{hard_no}），已停机止损，禁止发送", "alert_id": aid}
+
+            cold_reason = detect_sustained_coldness(thread_msgs, int(c.get("unanswered_proactive") or 0))
+            if cold_reason:
+                self.store.mark_stopped(wxid, True, cold_reason)
+                aid = self.store.create_alert(
+                    wxid=wxid,
+                    label=c["label"],
+                    kind="rejected_cold",
+                    summary=f"检测到持续冷淡（{cold_reason}），已自动停机止损。",
+                    trigger_messages="\n".join(recent_in),
+                )
+                return {"ok": False, "error": f"检测到持续冷淡（{cold_reason}），已停机止损，禁止发送", "alert_id": aid}
+
+            invite_hit = detect_invite_meet_relation(recent_in) or detect_invite_meet_relation([raw_txt])
+            if invite_hit:
+                return {
+                    "ok": False,
+                    "error": f"涉及邀约/见面/关系确认（「{invite_hit}」），必须由本人亲自处理，禁止代发",
+                    "escalate_kind": "invite_meet_relation",
+                    "draft_for_owner": raw_txt,
+                }
+
+            if is_pro:
+                if self.engine.is_quiet_hours():
+                    return {"ok": False, "error": "当前处于免打扰时段，禁止主动发起"}
+                allowed, pro_reason = can_auto_proactive(c, thread_msgs)
+                if not allowed:
+                    return {"ok": False, "error": f"主动门禁拦截：{pro_reason}"}
+                lt_cap = self.store.get_live_tuning().get("max_daily_proactive_global")
+                daily_cap = int(
+                    lt_cap if lt_cap is not None else self.cfg.get("advisor", "max_daily_proactive_global", 6)
+                )
+                used = self.store.proactive_count_today_global()
+                if used >= daily_cap:
+                    return {"ok": False, "error": f"今日全局主动配额已用完（{used}/{daily_cap}）"}
+
             cleaned_list = sanitize_and_cap_replies([raw_txt], self.engine.style, is_proactive=is_pro)
             if not cleaned_list:
                 return {"ok": False, "error": "待发文本为空"}
             txt = cleaned_list[0]
+            if thread_msgs and thread_msgs[-1].get("direction") in ("out_twin", "out_owner"):
+                last_my = thread_msgs[-1].get("content") or ""
+                if text_redundancy(txt, last_my) >= 0.35:
+                    return {"ok": False, "error": "与上一条我方发言高度重复，已拦截（避免话痨复读）"}
             leak = check_cross_contact_leak([txt], wxid, self.store.list_contacts())
             if leak:
                 return {"ok": False, "error": f"防串线硬拦截：{leak}"}
+
+            photo_p = str(args.get("photo_path") or "").strip()
+            if photo_p:
+                known = {str(Path(p["path"]).resolve()) for p in self.store.list_real_catalog(only_real=True)}
+                if str(Path(photo_p).resolve()) not in known:
+                    return {
+                        "ok": False,
+                        "error": "照片不在已登记的真实相册中，拒绝发送（请先用 twin_update_owner_profile.register_photos 登记）",
+                    }
 
             self.engine._mark_twin_sent(wxid, txt)
             ok, msg = self.transport.send_text(wxid, c["label"], txt)
             if ok:
                 self.store.record_message(wxid, "out_twin", txt, "文本")
+                if is_pro:
+                    self.store.bump_unanswered_proactive(wxid)
                 self.store.record_decision(
                     trigger_type="proactive" if is_pro else "agent_confirmed",
                     target_wxid=wxid,
@@ -439,12 +546,13 @@ class TwinMCPHandler:
                     raw_obj={"text": txt, "is_proactive": is_pro},
                     status="ok",
                 )
-            photo_p = str(args.get("photo_path") or "").strip()
-            if ok and photo_p and Path(photo_p).is_file():
+            photo_sent = ""
+            if ok and photo_p:
                 ok_img, _ = self.transport.send_image(wxid, c["label"], Path(photo_p))
                 if ok_img:
+                    photo_sent = photo_p
                     self.store.record_photo_sent(photo_p, "real", wxid, "Agent确认发送")
-            return {"ok": ok, "message": msg, "sent_text": txt}
+            return {"ok": ok, "message": msg, "sent_text": txt if ok else "", "photo_sent": photo_sent}
 
         if name == "twin_set_auto_guard":
             return self.engine.apply_live_agent_tuning(
@@ -518,12 +626,14 @@ class TwinMCPHandler:
         if method == "notifications/initialized" or req_id is None:
             return None
         if method == "initialize":
+            want = str(params.get("protocolVersion") or "")
+            version = want if want in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "wechat-twin-mcp", "version": "0.5.0"},
                 },
             }
@@ -550,25 +660,31 @@ class TwinMCPHandler:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
+class _StdoutGuard:
+    """stdio 传输期间把 print 等杂散输出改道到 stderr，避免污染 JSON-RPC 帧。"""
+
+    def __init__(self, real):
+        self._real = real
+
+    def write(self, s):
+        sys.stderr.write(s)
+
+    def flush(self):
+        sys.stderr.flush()
+
+    def __getattr__(self, item):
+        return getattr(self._real, item)
+
+
 def run_stdio_server() -> int:
     sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
+    real_stdout = sys.stdout
+    real_stdout.reconfigure(encoding="utf-8", newline="\n")
+    sys.stdout = _StdoutGuard(real_stdout)
     handler = TwinMCPHandler()
     for line in sys.stdin:
         s = line.strip()
         if not s:
-            continue
-        if s.lower().startswith("content-length:"):
-            n = int(s.split(":", 1)[1].strip())
-            sys.stdin.readline()
-            body = sys.stdin.read(n)
-            req = json.loads(body)
-            resp = handler.handle_rpc(req)
-            if resp is not None:
-                raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-                sys.stdout.write(f"Content-Length: {len(raw)}\r\n\r\n")
-                sys.stdout.write(raw.decode("utf-8"))
-                sys.stdout.flush()
             continue
         try:
             req = json.loads(s)
@@ -576,6 +692,6 @@ def run_stdio_server() -> int:
             continue
         resp = handler.handle_rpc(req)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            real_stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            real_stdout.flush()
     return 0

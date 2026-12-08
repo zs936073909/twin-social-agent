@@ -19,6 +19,7 @@ from typing import Any
 QUESTION_RE = re.compile(r"[?？]|(吗|呢|么|啥|哪|怎么|为啥|干嘛|几点|推荐|好吃吗|去哪|喜欢)[?？!！。~]*$")
 WARM_RE = re.compile(r"(哈哈|嘿嘿|嘻嘻|哈哈哈哈|笑死|好可爱|太绝了|哇|赞|厉害|喜欢|开心|期待|下次|一起|想吃|想去|超棒|不错|好玩|确实|太懂)")
 COLD_EXACT = {"嗯", "哦", "噢", "行", "好", "好的", "嗯嗯", "哦哦", "呵呵", "知道了", "随便", "还好", "忙"}
+MIN_SAMPLE_MESSAGES = 10
 
 
 def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -121,22 +122,31 @@ def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, 
     tot_init = her_inits + my_inits
     ib = int(round((her_inits / tot_init) * 100)) if tot_init > 0 else 50
 
-    # 5. Momentum (近 7 天 vs 更早)
+    # 5. Momentum (近 7 天日均 vs 前 14 天日均，必须按窗口长度归一化后再比较)
     now = time.time()
     her_7d = sum(1 for m in her_msgs if now - float(m.get("created_at") or 0) <= 7 * 86400)
     her_prev = sum(1 for m in her_msgs if 7 * 86400 < now - float(m.get("created_at") or 0) <= 21 * 86400)
-    if her_7d >= 4 and her_7d >= her_prev * 0.8:
-        momentum = "升温"
-        mom_score = 78
-    elif her_7d == 0 and n_her > 0:
+    sample_sufficient = n_tot >= MIN_SAMPLE_MESSAGES
+    if not sample_sufficient:
+        momentum = "数据不足"
+        mom_score = 58
+    elif her_7d == 0:
         momentum = "降温"
         mom_score = 32
-    elif her_prev > 0 and her_7d < her_prev * 0.35:
-        momentum = "降温"
-        mom_score = 38
+    elif her_prev < 3:
+        momentum = "升温" if her_7d >= 4 else "稳定"
+        mom_score = 78 if her_7d >= 4 else 58
     else:
-        momentum = "稳定"
-        mom_score = 58
+        ratio = (her_7d / 7.0) / (her_prev / 14.0)
+        if ratio >= 1.25:
+            momentum = "升温"
+            mom_score = 78
+        elif ratio <= 0.6:
+            momentum = "降温"
+            mom_score = 38
+        else:
+            momentum = "稳定"
+            mom_score = 58
 
     # 6. 五维雷达分与基准评级
     heat = int(contact.get("heat_score") or 50)
@@ -175,6 +185,9 @@ def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, 
         grade_label = "D级 · 建议止损省精力"
         invite_pct = 5
 
+    if not sample_sufficient:
+        invite_pct = min(invite_pct, 20)
+
     # 规则推导默认归类（未跑 LLM 深度诊断前也能立刻给出高价值客观洞察）
     if stopped or cold_rate >= 0.55:
         default_archetype = "低兴趣客套 / 防御停滞型"
@@ -206,7 +219,9 @@ def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, 
         "her_initiations": her_inits,
         "my_initiations": my_inits,
         "her_msgs_7d": her_7d,
+        "her_msgs_prev_14d": her_prev,
         "momentum": momentum,
+        "sample_sufficient": sample_sufficient,
         "scores": {
             "reciprocity_index": ri,
             "latency_symmetry": lss,

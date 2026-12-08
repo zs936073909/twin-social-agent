@@ -1,10 +1,12 @@
 """Twin 本地 HTTP 后端服务（直出 twin/static/index.html + 本地静态库 Tailwind/daisyUI/Alpine/bigger-picture + 全套 JSON API）。"""
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import mimetypes
 import os
+import secrets
 import subprocess
 import threading
 import time
@@ -13,11 +15,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .config import DATA
 from .llm import PROVIDER_PRESETS, fetch_remote_models, normalize_base_url
 from .style import extract_from_wechat_db, load_style
 
 log = logging.getLogger("twin.panel")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+TOKEN_FILE = DATA / "panel.token"
 
 
 class PanelServer:
@@ -29,6 +33,28 @@ class PanelServer:
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._closing_deadline: float = 0.0
+        self.token = self._load_or_create_token()
+
+    def _load_or_create_token(self) -> str:
+        """控制台鉴权令牌：优先 config.toml，其次本地持久化文件，都没有则新建。"""
+        cfg_token = str(self.engine.cfg.get("panel", "token", "") or "").strip()
+        if cfg_token:
+            return cfg_token
+        try:
+            if TOKEN_FILE.is_file():
+                saved = TOKEN_FILE.read_text(encoding="utf-8").strip()
+                if saved:
+                    return saved
+        except Exception:
+            pass
+        token = secrets.token_urlsafe(32)
+        try:
+            TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+            TOKEN_FILE.write_text(token, encoding="utf-8")
+            os.chmod(TOKEN_FILE, 0o600)
+        except Exception as e:
+            log.warning("无法持久化控制台令牌，本次运行使用内存令牌：%s", e)
+        return token
 
     def _trigger_shutdown(self, reason: str) -> None:
         log.info("收到退出指令 (%s)，正在安全关闭...", reason)
@@ -58,6 +84,26 @@ class PanelServer:
             def log_message(self, fmt, *args):
                 return
 
+            def _host_ok(self) -> bool:
+                """只接受本机 Host，挡住 DNS rebinding。"""
+                host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+                return host in ("127.0.0.1", "localhost", "[::1]")
+
+            def _origin_ok(self, strict: bool) -> bool:
+                origin = self.headers.get("Origin")
+                if origin is None:
+                    return not strict
+                o = urlparse(origin)
+                if o.hostname not in ("127.0.0.1", "localhost", "[::1]"):
+                    return False
+                return o.port in (None, panel_self.port)
+
+            def _token_ok(self) -> bool:
+                supplied = self.headers.get("X-Twin-Token") or ""
+                if not supplied:
+                    supplied = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
+                return bool(supplied) and hmac.compare_digest(supplied, panel_self.token)
+
             def _send_json(self, obj: dict, code: int = 200):
                 raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
@@ -83,6 +129,17 @@ class PanelServer:
 
             def do_GET(self):
                 parsed = urlparse(self.path)
+                if not self._host_ok():
+                    self.send_error(403)
+                    return
+
+                if parsed.path == "/api/bootstrap":
+                    return self._send_json({"token": panel_self.token})
+
+                if parsed.path.startswith("/api/") and not self._token_ok():
+                    self.send_error(401)
+                    return
+
                 if parsed.path == "/":
                     eng.ui_ever_connected = True
                     eng.last_ui_heartbeat = time.time()
@@ -149,6 +206,8 @@ class PanelServer:
                         "kb_backend": eng.kb.backend,
                         "llm_providers": eng.store.list_llm_providers(mask_key=True),
                         "llm_pool": eng.store.llm_pool_summary(),
+                        "llm_usage_today": eng.store.llm_usage_summary(days=1),
+                        "llm_usage_7d": eng.store.llm_usage_summary(days=7),
                         "llm_presets": PROVIDER_PRESETS,
                         "root_dir": root_dir,
                         "python_exe": py_exe,
@@ -197,9 +256,30 @@ class PanelServer:
                 self.send_error(404)
 
             def do_POST(self):
-                ln = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}") if ln else {}
                 p = urlparse(self.path).path
+                if not self._host_ok():
+                    self.send_error(403)
+                    return
+
+                if p == "/api/window_closing":
+                    # 关窗信标走 sendBeacon，带不了自定义头；改为强制同源校验
+                    if not self._origin_ok(strict=True):
+                        self.send_error(403)
+                        return
+                else:
+                    if not self._token_ok():
+                        self.send_error(401)
+                        return
+                    ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ctype != "application/json" or not self._origin_ok(strict=False):
+                        self.send_error(403)
+                        return
+
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln > 8 * 1024 * 1024:
+                    self.send_error(413)
+                    return
+                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}") if ln else {}
 
                 if p == "/api/window_closing":
                     if eng.store.exit_on_window_close:
@@ -302,7 +382,10 @@ class PanelServer:
                                 "手机第一视角自然光真实感",
                             )
                             if created and old_path:
-                                eng.store.delete_real_photo(old_path)
+                                try:
+                                    eng.store.delete_real_photo(old_path)
+                                except ValueError:
+                                    pass
                             eng.photo_gen_status = {"running": False, "step": f"已重绘「{cap}」" if created else "重绘失败，请重试", "done": len(created), "total": 1}
                         except Exception as e:
                             eng.photo_gen_status = {"running": False, "step": f"重绘异常: {e}", "done": 0, "total": 1}
@@ -311,7 +394,10 @@ class PanelServer:
                     return self._send_json({"ok": True})
 
                 if p == "/api/photo/delete":
-                    eng.store.delete_real_photo(str(body["path"]))
+                    try:
+                        eng.store.delete_real_photo(str(body["path"]))
+                    except ValueError as e:
+                        return self._send_json({"ok": False, "error": str(e)}, 403)
                     return self._send_json({"ok": True})
 
                 if p == "/api/contact/add":

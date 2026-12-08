@@ -23,7 +23,11 @@ INVITE_MEET_RELATION_PATTERNS = [
 INVITE_MEET_RELATION_RE = re.compile("|".join(INVITE_MEET_RELATION_PATTERNS))
 
 FORBIDDEN_IMAGE_WORDS = re.compile(
-    r"(自拍|本人|人像|帅哥|美女|男孩|女孩|男人|女人|脸|露脸|全身照|半身照|对镜拍|portrait|selfie|person|human|face|girl|boy|man|woman)",
+    r"(自拍|本人|人像|人脸|人物|人影|人群|路人|行人|游客|模特|合影|情侣|背影|侧影|"
+    r"小孩|儿童|婴儿|宝宝|男孩|女孩|男生|女生|男人|女人|少年|少女|老人|大爷|大妈|"
+    r"手部|人手|手指|双手|一只手|手背|手持|牵手|"
+    r"人|脸|露脸|全身照|半身照|对镜拍|"
+    r"\b(?:portrait|selfie|person|people|human|face|girl|boy|man|woman|crowd|child|children|kid|hand|hands|silhouette)\b)",
     re.IGNORECASE,
 )
 
@@ -139,24 +143,13 @@ def can_auto_proactive(contact: dict, thread_msgs: list[dict], now: float | None
     return True, "ok"
 
 
-# 兼容旧名导入
-sanitize_Replies = sanitize_and_cap_replies
-
-
-# 过滤掉模型顺手写的“无人物/不含人脸/不要自拍”等正面安全否定句，避免误伤底线拦截
-SAFE_NEGATION_RE = re.compile(
-    r"(?:无|没有|不含|不要出现|严禁出现|不包含|排除|切勿出现)(?:任何)?(?:(?:人物|人像|人脸|自拍|路人|行人|手部|全身|脸部|镜面自拍|person|people|human|face|selfie)[、，,和与或/\s]*)+",
-    re.IGNORECASE,
-)
-
-
 def validate_gen_image_prompt(category: str, prompt: str) -> tuple[bool, str]:
     cat = (category or "").lower().strip()
     if cat not in ("scenery", "landscape", "food", "风景", "美食"):
         return False, f"生图类别「{category}」不在允许范围（仅限风景/美食）"
     raw = (prompt or "").strip()
-    checked = SAFE_NEGATION_RE.sub("", raw)
-    if FORBIDDEN_IMAGE_WORDS.search(checked):
+    # 直接检测原文：任何人物/人脸/手部相关词（含“无人物，有个人影”这类绕过写法）一律拦截
+    if FORBIDDEN_IMAGE_WORDS.search(raw):
         return False, "生图描述包含人物/自拍相关词，已按底线拦截"
     safe_prompt = (
         f"{raw}，第一视角手机随手拍，自然真实光线，日常实拍生活质感，"

@@ -80,11 +80,15 @@ class WeChatTransport:
         ]
         if not priv:
             return None
-        # 优先精确匹配 remark，其次精确匹配 nick_name
-        exact = [h for h in priv if h.get("remark") == label] or [h for h in priv if h.get("nick_name") == label]
-        chosen = exact[0] if len(exact) == 1 else (priv[0] if len(priv) == 1 else None)
+        # 只接受精确匹配（备注名 / 昵称 / wxid），模糊命中一律拒绝，杜绝解析到同名的另一个人
+        exact = (
+            [h for h in priv if h.get("remark") == label]
+            or [h for h in priv if h.get("nick_name") == label]
+            or [h for h in priv if h.get("username") == label]
+        )
+        chosen = exact[0] if len(exact) == 1 else None
         if chosen is None:
-            log.error("白名单名称「%s」命中多个联系人 %s，请改用唯一备注名！", label, priv)
+            log.error("白名单名称「%s」无法唯一精确匹配（候选 %s），请改用唯一备注名或直接填 wxid", label, [h.get("username") for h in priv])
             return None
         return {
             "wxid": chosen["username"],
@@ -356,25 +360,59 @@ class WeChatTransport:
                 return
             time.sleep(0.8)
 
+    def _session_watermark(self, wxid: str) -> tuple[int, set[tuple[int, int]]]:
+        """记录目标会话当前顶部消息的身份集合，作为本次发送回读的门槛。"""
+        try:
+            rows = self.db.get_messages(wxid, limit=8) or []
+        except Exception:
+            return 0, set()
+        if not rows:
+            return 0, set()
+        seq = max(int(r.get("sort_seq") or 0) for r in rows)
+        ids = {(int(r.get("sort_seq") or 0), int(r.get("local_id") or 0)) for r in rows}
+        return seq, ids
+
+    def _verify_landed(self, wxid: str, text: str, watermark: tuple[int, set[tuple[int, int]]], timeout: float = 8.0) -> bool:
+        """只在目标 wxid 的会话里回读，确认这条消息确实发给了正确的人。"""
+        base_seq, seen_ids = watermark
+        deadline = time.time() + timeout
+        while True:
+            try:
+                rows = self.db.get_messages(wxid, limit=8) or []
+            except Exception:
+                rows = []
+            for m in rows:
+                seq = int(m.get("sort_seq") or 0)
+                ident = (seq, int(m.get("local_id") or 0))
+                if seq < base_seq or ident in seen_ids:
+                    continue
+                if m.get("sender_id") != 2:
+                    continue
+                if (m.get("content") or "") == text:
+                    return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.6)
+
     def send_text(self, wxid: str, display_label: str, text: str) -> tuple[bool, str]:
-        """向指定联系人发送一条文本，带剪贴板还原 + 数据库回读确认。"""
+        """向指定联系人发送一条文本，带剪贴板还原 + 按 wxid 精确回读确认。"""
         if "@chatroom" in wxid:
             return False, "禁止向群聊发送"
         with self._send_lock:
             if not self.ensure_wechat_awake() or self._gui is None:
                 return False, "微信主窗口未就绪（可能未登录或锁屏）"
             self._wait_user_idle()
+            watermark = self._session_watermark(wxid)
             saved_clip = None
             try:
                 saved_clip = pyperclip.paste()
             except Exception:
                 pass
             try:
-                # 驱动界面打开会话必须传备注名/昵称（搜索框不认 wxid）
-                resp = self._gui.send_msg(text, who=display_label, verify=True)
-                if resp.is_success:
-                    return True, str(resp.get("message") or "ok")
-                return False, str(resp.get("message") or "发送未确认")
+                # 驱动界面打开会话必须传备注名/昵称（搜索框不认 wxid），因此这里关掉 vendor 的模糊回读
+                resp = self._gui.send_msg(text, who=display_label, verify=False)
+                if not resp.is_success:
+                    return False, str(resp.get("message") or "发送未确认")
             except Exception as e:
                 self._gui = None
                 return False, f"发送异常: {e}"
@@ -384,6 +422,9 @@ class WeChatTransport:
                         pyperclip.copy(saved_clip)
                     except Exception:
                         pass
+            if self._verify_landed(wxid, text, watermark):
+                return True, "ok"
+            return False, "发送器报告成功，但未在目标会话回读到该消息（疑似发错人或未落库），已停止后续动作"
 
     def send_image(self, wxid: str, display_label: str, image_path: Path) -> tuple[bool, str]:
         if "@chatroom" in wxid:

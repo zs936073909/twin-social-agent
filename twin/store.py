@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import sqlite3
 import threading
@@ -13,7 +15,54 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import DB_FILE, FACTS_FILE
+from .config import DATA, DB_FILE, FACTS_FILE
+
+SECRET_FILE = DATA / ".secret_key"
+_ENC_PREFIX = "enc:v1:"
+
+
+def _master_key() -> bytes:
+    """本机密钥：首次运行随机生成并持久化，仅用于加密本地库中的中转站 API Key。"""
+    try:
+        if SECRET_FILE.is_file():
+            raw = SECRET_FILE.read_text(encoding="utf-8").strip()
+            if raw:
+                return base64.urlsafe_b64decode(raw)
+    except Exception:
+        pass
+    key = hashlib.sha256(f"{SECRET_FILE}|{time.time_ns()}".encode("utf-8")).digest()
+    try:
+        SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SECRET_FILE.write_text(base64.urlsafe_b64encode(key).decode("ascii"), encoding="utf-8")
+    except Exception:
+        pass
+    return key
+
+
+def _fernet():
+    from cryptography.fernet import Fernet
+
+    return Fernet(base64.urlsafe_b64encode(_master_key()))
+
+
+def encrypt_secret(plain: str) -> str:
+    s = (plain or "").strip()
+    if not s or s.startswith(_ENC_PREFIX):
+        return s
+    try:
+        return _ENC_PREFIX + _fernet().encrypt(s.encode("utf-8")).decode("ascii")
+    except Exception:
+        return s
+
+
+def decrypt_secret(stored: str) -> str:
+    s = (stored or "").strip()
+    if not s.startswith(_ENC_PREFIX):
+        return s
+    try:
+        return _fernet().decrypt(s[len(_ENC_PREFIX):].encode("ascii")).decode("utf-8")
+    except Exception:
+        return ""
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -165,6 +214,17 @@ CREATE TABLE IF NOT EXISTS kv (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    provider_id INTEGER DEFAULT 0,
+    provider_name TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    prompt_tokens INTEGER DEFAULT 0,
+    completion_tokens INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts);
 """
 
 MIGRATE_CONTACT_COLS = {
@@ -400,11 +460,13 @@ class Store:
             d["cooldown_remaining_s"] = cd_rem
             if d["status"] == "cooldown" and cd_rem == 0:
                 d["status"] = "degraded"
-            raw_k = str(d.get("api_key") or "")
+            raw_k = decrypt_secret(str(d.get("api_key") or ""))
             d["has_api_key"] = bool(raw_k)
             d["api_key_masked"] = self._mask_secret(raw_k)
             if mask_key:
                 d.pop("api_key", None)
+            else:
+                d["api_key"] = raw_k
             out.append(d)
         return out
 
@@ -416,8 +478,10 @@ class Store:
             d = dict(row)
             d["enabled"] = bool(d.get("enabled", 1))
             d["json_ok"] = bool(d.get("json_ok", 0))
-            d["has_api_key"] = bool(d.get("api_key"))
-            d["api_key_masked"] = self._mask_secret(str(d.get("api_key") or ""))
+            plain_key = decrypt_secret(str(d.get("api_key") or ""))
+            d["api_key"] = plain_key
+            d["has_api_key"] = bool(plain_key)
+            d["api_key_masked"] = self._mask_secret(plain_key)
             return d
 
     def save_llm_provider(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -440,12 +504,13 @@ class Store:
                 if not existing:
                     raise ValueError(f"provider id={pid} not found")
                 # 留空或传掩码占位时沿用原 Key
-                final_key = str(existing["api_key"] or "") if (not raw_key or "****" in raw_key) else raw_key
+                existing_key = decrypt_secret(str(existing["api_key"] or ""))
+                final_key = existing_key if (not raw_key or "****" in raw_key) else raw_key
                 prio = int(data["priority"]) if data.get("priority") is not None else int(existing["priority"])
                 changed_conn = (
                     base_url != str(existing["base_url"])
                     or model != str(existing["model"])
-                    or final_key != str(existing["api_key"] or "")
+                    or final_key != existing_key
                 )
                 if changed_conn:
                     self._conn.execute(
@@ -454,7 +519,7 @@ class Store:
                             priority=?, weight=?, enabled=?, status='untested', json_ok=0,
                             last_error='', cooldown_until=0, consecutive_fails=0, updated_at=?
                            WHERE id=?""",
-                        (name, preset, kind, base_url, final_key, model, prio, weight, enabled, now, int(pid)),
+                        (name, preset, kind, base_url, encrypt_secret(final_key), model, prio, weight, enabled, now, int(pid)),
                     )
                 else:
                     self._conn.execute(
@@ -478,10 +543,57 @@ class Store:
                         name, preset, kind, base_url, api_key, model, priority, weight, enabled,
                         status, created_at, updated_at
                     ) VALUES(?,?,?,?,?,?,?,?,?, 'untested', ?, ?)""",
-                    (name, preset, kind, base_url, raw_key, model, prio, weight, enabled, now, now),
+                    (name, preset, kind, base_url, encrypt_secret(raw_key), model, prio, weight, enabled, now, now),
                 )
                 self._conn.commit()
                 return self.get_llm_provider(int(cur.lastrowid))  # type: ignore
+
+    def record_llm_usage(
+        self,
+        provider_id: int,
+        provider_name: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO llm_usage(ts, provider_id, provider_name, model, prompt_tokens, completion_tokens)
+                   VALUES(?,?,?,?,?,?)""",
+                (time.time(), int(provider_id), str(provider_name), str(model),
+                 max(0, int(prompt_tokens)), max(0, int(completion_tokens))),
+            )
+            self._conn.commit()
+
+    def llm_usage_summary(self, days: int = 1) -> dict[str, Any]:
+        since = time.time() - max(1, int(days)) * 86400
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT provider_name, model, COUNT(*) n,
+                          SUM(prompt_tokens) p, SUM(completion_tokens) c
+                     FROM llm_usage WHERE ts >= ?
+                    GROUP BY provider_name, model ORDER BY (p + c) DESC""",
+                (since,),
+            ).fetchall()
+        items = [
+            {
+                "provider": r["provider_name"],
+                "model": r["model"],
+                "calls": int(r["n"]),
+                "prompt_tokens": int(r["p"] or 0),
+                "completion_tokens": int(r["c"] or 0),
+                "total_tokens": int((r["p"] or 0) + (r["c"] or 0)),
+            }
+            for r in rows
+        ]
+        return {
+            "days": days,
+            "calls": sum(i["calls"] for i in items),
+            "prompt_tokens": sum(i["prompt_tokens"] for i in items),
+            "completion_tokens": sum(i["completion_tokens"] for i in items),
+            "total_tokens": sum(i["total_tokens"] for i in items),
+            "by_channel": items,
+        }
 
     def delete_llm_provider(self, pid: int) -> None:
         with self._lock:
@@ -1198,23 +1310,31 @@ class Store:
             )
             self._conn.commit()
 
-    def list_real_catalog(self) -> list[dict]:
+    def list_real_catalog(self, only_real: bool = False) -> list[dict]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM photos_catalog ORDER BY added_at DESC").fetchall()
             out = []
             for r in rows:
                 d = dict(r)
+                if only_real and d.get("source", "real") != "real":
+                    continue
                 if Path(d["path"]).exists():
-                    sent_rows = self._conn.execute("SELECT wxid FROM photo_usage WHERE photo_path=?", (d["path"],)).fetchall()
+                    sent_rows = self._conn.execute("SELECT wxid FROM photo_usage WHERE wxid!='' AND photo_path=?", (d["path"],)).fetchall()
                     d["sent_count"] = len(sent_rows)
                     out.append(d)
             return out
 
     def delete_real_photo(self, path: str) -> None:
+        """只允许删除已登记在册的照片，未登记路径一律拒绝（防止任意文件删除）。"""
+        target = str(Path(path).resolve())
         with self._lock:
+            rows = self._conn.execute("SELECT path FROM photos_catalog").fetchall()
+            known = {str(Path(r[0]).resolve()) for r in rows}
+            if target not in known:
+                raise ValueError("该路径不在照片目录中，拒绝删除")
             self._conn.execute("DELETE FROM photos_catalog WHERE path=?", (path,))
             self._conn.commit()
-        p = Path(path)
+        p = Path(target)
         if p.exists():
             try:
                 p.unlink()
@@ -1351,13 +1471,23 @@ class Store:
             return {r["photo_path"] for r in rows}
 
     def generated_count_today(self) -> int:
+        """今日真实发生的生图调用次数（按调用记账，与是否发送无关）。"""
         day_start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM photo_usage WHERE kind='generated' AND sent_at>=?",
+                "SELECT COUNT(*) AS n FROM photo_usage WHERE kind='gen_call' AND sent_at>=?",
                 (day_start,),
             ).fetchone()
             return int(row["n"] if row else 0)
+
+    def record_photo_generated(self, path: str) -> None:
+        """记账一次真实生图调用（wxid 留空，不参与任何联系人的已发图去重）。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO photo_usage(photo_path,kind,wxid,scene_desc,sent_at) VALUES(?,?,?,?,?)",
+                (str(path), "gen_call", "", "生图调用记账", time.time()),
+            )
+            self._conn.commit()
 
     def get_metrics(self) -> dict:
         with self._lock:

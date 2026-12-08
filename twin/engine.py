@@ -64,7 +64,7 @@ class TwinEngine:
         self.llm = llm or LLMClient(cfg, store=store)
         self.media = media or MediaManager(cfg, store)
         self.kb = kb or KnowledgeBase()
-        self.style = load_style(getattr(transport, "db", None))
+        self.style = load_style(getattr(transport, "db", None), whitelist_wxids={c["wxid"] for c in store.list_contacts()})
         self.pending: dict[str, PendingBatch] = {}
         self._inflight: set[str] = set()
         self._recent_twin_texts: dict[str, list[tuple[float, str]]] = {}

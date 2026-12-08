@@ -344,6 +344,7 @@ class KnowledgeBase:
         self._bge: PureNumpyBGE | None = None
         self._matrix: np.ndarray | None = None
         self.backend = "char_ngram"
+        self.degraded_reason = ""
         self.reload()
 
     def _corpus_fingerprint(self, files: list[Path]) -> str:
@@ -378,6 +379,7 @@ class KnowledgeBase:
             if self._bge is None:
                 self._bge = PureNumpyBGE(self.bge_dir)
             self.backend = "bge-small-zh-v1.5 (512d 本地书籍向量库)"
+            self.degraded_reason = ""
 
             # 按分片内容哈希做增量向量缓存：增删单本书籍时仅编码新增/修改分片（删除 <5ms，新增仅 ~0.4s）
             cached_map: dict[str, np.ndarray] = {}
@@ -413,9 +415,10 @@ class KnowledgeBase:
                     encoding="utf-8",
                 )
         except Exception as e:
-            log.info("本地 BGE 向量化降级为字符相似度 (%s)", e)
+            log.warning("本地 BGE 向量化降级为字符相似度 (%s)", e)
             self._bge = None
             self.backend = "char_ngram_fallback"
+            self.degraded_reason = str(e)[:160]
             self._matrix = None
 
     def distill_text_with_llm(self, title: str, raw_text: str, llm) -> tuple[str, int]:
@@ -537,20 +540,30 @@ class KnowledgeBase:
     def summary(self) -> dict[str, Any]:
         return {
             "backend": self.backend,
+            "degraded": self.backend != "bge-small-zh-v1.5 (512d 本地书籍向量库)",
+            "degraded_reason": self.degraded_reason,
             "books_count": len(self.book_files),
             "chunks_count": len(self.chunks),
             "books": self.book_files,
         }
 
-    def retrieve(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
-        """检索最匹配当前追求阶段与对话语境的 Top-K 书籍理论段落，供 AI 内部决策推理。"""
+    def retrieve(self, query: str, top_k: int = 3, min_score: float | None = None) -> list[dict[str, Any]]:
+        """检索最匹配当前追求阶段与对话语境的 Top-K 书籍理论段落，供 AI 内部决策推理。
+        低于相关性阈值（min_score）的段落直接丢弃，避免把无关理论硬塞进提示词。
+        """
         if not self.chunks:
             return []
         q = (query or "").strip()
         if not q:
             return self.chunks[:top_k]
 
-        if self._bge is not None and self._matrix is not None:
+        use_dense = self._bge is not None and self._matrix is not None
+        if min_score is None:
+            # 实测标定：BGE 混合分相关段落 0.62~0.75、无关查询 0.58~0.61；
+            # 字符 n-gram 降级路径相关 0.11~0.21、无关 0.04~0.085
+            min_score = 0.615 if use_dense else 0.085
+
+        if use_dense:
             qv = self._bge.encode(q, is_query=True)
             dense = self._matrix @ qv
             q_grams = {q[i : i + 2] for i in range(max(1, len(q) - 1))}
@@ -574,11 +587,14 @@ class KnowledgeBase:
         seen_books: dict[str, int] = {}
         max_per_book = 1 if len(self.book_files) >= top_k else 2
         for idx in ranked:
+            score = float(sims[int(idx)])
+            if score < min_score:
+                break
             c = dict(self.chunks[int(idx)])
             if seen_books.get(c["file"], 0) >= max_per_book:
                 continue
             seen_books[c["file"]] = seen_books.get(c["file"], 0) + 1
-            c["score"] = round(float(sims[int(idx)]), 4)
+            c["score"] = round(score, 4)
             c["school"] = c["book"]
             c["title"] = c["section"]
             c["rule"] = c["content"]

@@ -35,21 +35,56 @@ def setup_logging(quiet_stdout: bool = False) -> None:
     )
 
 
+def _twin_daemon_pids(my_pid: int) -> list[int]:
+    """扫描出真正在跑 `python -m twin run` 的进程（按命令行精确匹配，绝不误杀无关 python）。"""
+    pids: list[int] = []
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            info = p.info
+            if int(info["pid"]) == my_pid:
+                continue
+            if "python" not in (info.get("name") or "").lower():
+                continue
+            tokens = [str(t).lower() for t in (info.get("cmdline") or [])]
+            if not any(t == "twin" or t.endswith(("/twin", "\\twin")) for t in tokens):
+                continue
+            if "run" not in tokens:
+                continue
+            pids.append(int(info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return pids
+
+
 def stop_existing_daemon() -> bool:
     """若已有旧的 twin run 实例占用端口，先干净终止它，避免双实例冲突。"""
     my_pid = os.getpid()
-    killed = False
+    pids = set(_twin_daemon_pids(my_pid))
     if PID_FILE.exists():
         try:
-            old_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-            if old_pid != my_pid and psutil.pid_exists(old_pid):
-                p = psutil.Process(old_pid)
-                if "python" in (p.name() or "").lower():
-                    p.terminate()
-                    p.wait(timeout=3)
-                    killed = True
+            recorded = json.loads(PID_FILE.read_text(encoding="utf-8"))
+            if isinstance(recorded, dict) and recorded.get("pid"):
+                pid = int(recorded["pid"])
+                if pid != my_pid:
+                    p = psutil.Process(pid)
+                    if p.create_time() == float(recorded.get("create_time") or 0):
+                        pids.add(pid)
         except Exception:
             pass
+
+    killed = False
+    for pid in pids:
+        try:
+            p = psutil.Process(pid)
+            p.terminate()
+            p.wait(timeout=3)
+            killed = True
+        except Exception:
+            try:
+                psutil.Process(pid).kill()
+                killed = True
+            except Exception:
+                pass
     return killed
 
 
@@ -106,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     transport = WeChatTransport(cfg)
 
     if cmd == "doctor":
-        style = extract_from_wechat_db(transport.db)
+        style = extract_from_wechat_db(transport.db, whitelist_wxids={c["wxid"] for c in store.list_contacts()})
         engine = TwinEngine(cfg, store, transport)
         engine.sync_whitelist(catchup_unanswered=False)
         awake = transport.ensure_wechat_awake()
@@ -124,7 +159,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # run 模式：自动接替旧实例 + 写 PID 文件
     stop_existing_daemon()
-    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    PID_FILE.write_text(
+        json.dumps({"pid": os.getpid(), "create_time": psutil.Process().create_time()}),
+        encoding="utf-8",
+    )
 
     engine = TwinEngine(cfg, store, transport)
     engine.sync_whitelist(catchup_unanswered=False)

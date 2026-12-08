@@ -20,13 +20,24 @@ FILLER_CANDIDATES = [
 SENSITIVE_RE = re.compile(r"(https?://\S+|\b1[3-9]\d{9}\b|\b\d{5,}\b|wxid_\w+|\[图片.*?\]|\[.*?\]|<msg>)")
 
 
-def extract_from_wechat_db(db, max_sessions: int = 18, per_session: int = 80) -> dict:
+def extract_from_wechat_db(
+    db,
+    max_sessions: int = 18,
+    per_session: int = 80,
+    whitelist_wxids: set[str] | None = None,
+) -> dict:
+    """抽取本人说话风格。传入 whitelist_wxids 时只采样在管联系人会话，避免把无关私聊卷进来。"""
     self_info = db.get_self_info()
     self_wxid = self_info.get("username") or db.wxid
     own_lines: list[str] = []
     burst_lengths: list[int] = []
 
-    for s in db.get_sessions(limit=max_sessions * 2):
+    scan_limit = 300 if whitelist_wxids else max_sessions * 2
+    sessions = db.get_sessions(limit=scan_limit)
+    if whitelist_wxids:
+        sessions = [s for s in sessions if (s.get("username") or "") in whitelist_wxids]
+
+    for s in sessions[:max_sessions]:
         uname = s.get("username") or ""
         if not uname or "@chatroom" in uname or uname in ("filehelper", "weixin") or uname.startswith("gh_"):
             continue
@@ -95,7 +106,7 @@ def extract_from_wechat_db(db, max_sessions: int = 18, per_session: int = 80) ->
     return profile
 
 
-def load_style(db=None) -> dict:
+def load_style(db=None, whitelist_wxids: set[str] | None = None) -> dict:
     if STYLE_FILE.exists():
         try:
             return json.loads(STYLE_FILE.read_text(encoding="utf-8"))
@@ -103,7 +114,7 @@ def load_style(db=None) -> dict:
             pass
     if db is not None:
         try:
-            return extract_from_wechat_db(db)
+            return extract_from_wechat_db(db, whitelist_wxids=whitelist_wxids)
         except Exception:
             pass
     return {

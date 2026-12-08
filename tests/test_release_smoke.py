@@ -103,7 +103,9 @@ def run_smoke():
     assert normalize_base_url("https://relay.example.com/v1/chat/completions/") == "https://relay.example.com/v1"
     assert sanitize_and_cap_replies(["上午忙得头疼", "上午看报表看到头疼", "中午随便吃点"], {"period_end_ratio": 0.02}, is_proactive=True) == ["上午忙得头疼"]
     assert not validate_gen_image_prompt("selfie", "本人自拍")[0]
-    assert validate_gen_image_prompt("food", "红烧牛肉面，不要出现任何人物和自拍")[0]
+    assert not validate_gen_image_prompt("food", "红烧牛肉面，不要出现任何人物和自拍")[0]
+    assert not validate_gen_image_prompt("scenery", "傍晚街角晚霞，无人物，有个人影")[0]
+    assert validate_gen_image_prompt("food", "热气腾腾的牛肉面和冰美式放在木质餐桌上")[0]
     print("[PASS] 1. URL 纠错 + 反话痨单气泡去重 + 无人像生图底线校验通过")
 
     # 2. 10 部内置著作 RAG 与 .docx 零依赖文本提取
@@ -111,7 +113,8 @@ def run_smoke():
     summ = kb.summary()
     assert summ["books_count"] >= 10 and summ["chunks_count"] >= 40, summ
     hits_kb = kb.retrieve("她刚加班完很累防备心重，怎么先卸刹车", top_k=3)
-    assert len(hits_kb) == 3
+    assert len(hits_kb) >= 1 and hits_kb[0]["score"] > 0.1, hits_kb
+    assert kb.retrieve("量子力学薛定谔方程推导", top_k=3) == [] or kb.retrieve("量子力学薛定谔方程推导", top_k=3)[0]["score"] < hits_kb[0]["score"]
     docx_txt = extract_text_from_uploaded_file("sample.docx", _make_docx_bytes(["第一段测试笔记内容超过四十个字符用于验证零依赖解析能力。"]))
     assert "零依赖解析能力" in docx_txt
     print(f"[PASS] 2. 10 部经典书库 RAG ({summ['books_count']}部/{summ['chunks_count']}段, {summ['backend']}) + .docx 解析通过")
@@ -197,7 +200,8 @@ def run_smoke():
                         "note": "冒烟测试实时热整改",
                     })
                     assert tune["ok"] and tune["hot_applied_via"] == "plan_a_live_http"
-                    st = json.loads(urllib.request.urlopen(url + "/api/state", timeout=5).read().decode())
+                    st_req = urllib.request.Request(url + "/api/state", headers={"X-Twin-Token": srv.token})
+                    st = json.loads(urllib.request.urlopen(st_req, timeout=5).read().decode())
                     assert "不用感叹号" in st["live_tuning"]["custom_directives"]
                     assert all("api_key" not in p for p in st["llm_providers"])
                     print("[PASS] 4. 方案 B MCP v0.5.0 (11工具) + 量化遥测 + 静默拒纳 + 防串线 + 方案 A 零重启热整改全部通过")

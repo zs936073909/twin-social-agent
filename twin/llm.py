@@ -284,7 +284,7 @@ class LLMClient:
         max_tokens: int,
         temperature: float,
         timeout: float,
-    ) -> str:
+    ) -> tuple[str, dict[str, Any]]:
         norm = normalize_base_url(base_url)
         payload = json.dumps({
             "model": model,
@@ -324,7 +324,8 @@ class LLMClient:
             content = str(msg.get("reasoning_content") or "").strip()
         if not content:
             raise RuntimeError("上游返回空内容 (content 为空)")
-        return content
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        return content, usage
 
     def _openai_stream_once(
         self,
@@ -335,7 +336,7 @@ class LLMClient:
         max_tokens: int,
         temperature: float,
         timeout: float,
-    ) -> str:
+    ) -> tuple[str, dict[str, Any]]:
         norm = normalize_base_url(base_url)
         client = OpenAI(
             base_url=norm,
@@ -350,9 +351,18 @@ class LLMClient:
             max_tokens=max_tokens,
             temperature=temperature,
             stream=True,
+            stream_options={"include_usage": True},
         )
         parts: list[str] = []
+        usage: dict[str, Any] = {}
         for chunk in stream:
+            if getattr(chunk, "usage", None):
+                u = chunk.usage
+                usage = {
+                    "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0,
+                    "completion_tokens": getattr(u, "completion_tokens", 0) or 0,
+                    "total_tokens": getattr(u, "total_tokens", 0) or 0,
+                }
             if chunk.choices:
                 c = getattr(chunk.choices[0].delta, "content", None)
                 if c:
@@ -360,7 +370,7 @@ class LLMClient:
         raw = "".join(parts).strip()
         if not raw:
             raise RuntimeError("流式返回空内容")
-        return raw
+        return raw, usage
 
     # ---------------- 两段式真连通探活（杜绝假 200） ----------------
     def probe_provider(self, provider: dict[str, Any], persist: bool = True, timeout: float = 22.0) -> dict[str, Any]:
@@ -413,7 +423,7 @@ class LLMClient:
             {"role": "user", "content": 'ping'},
         ]
         try:
-            reply = self._urllib_chat_once(
+            reply, _probe_usage = self._urllib_chat_once(
                 base_url=base_url,
                 api_key=api_key,
                 model=model,
@@ -601,14 +611,15 @@ class LLMClient:
             # priority：按优先级顺次兜底（同优先级健康优先）
             active.sort(key=lambda p: (p["priority"], _rank_tier(p), p["id"]))
 
-        # 如果冷却中的渠道还有机会作为最后一道兜底（全部活跃都失败时），按最快到期排序追加
-        cooling.sort(key=lambda p: float(p.get("cooldown_until") or 0))
-        return active + cooling
+        # 冷却中的渠道一律不参与本次调用：后台 maybe_probe_failed_channels 会在冷却到期后零浪费探测恢复
+        return active
 
     def call_json(self, messages: list[dict]) -> tuple[dict[str, Any], str, int]:
         candidates = self._select_candidates()
         if not candidates:
-            raise LLMExhaustedError("模型渠道池为空或全部已禁用，请先在「模型与中转站」接入至少 1 个模型")
+            raise LLMExhaustedError(
+                "没有可用的模型渠道：渠道池为空、全部被禁用，或全部处于冷却中（冷却到期后会自动探测恢复）"
+            )
 
         errors_log: list[str] = []
         for idx, ch in enumerate(candidates):
@@ -626,12 +637,12 @@ class LLMClient:
                 t0 = time.time()
                 try:
                     if sub_try == 0:
-                        raw = self._openai_stream_once(
+                        raw, usage = self._openai_stream_once(
                             base_url, api_key, model, messages,
                             self.max_tokens, self.temperature, self.timeout,
                         )
                     else:
-                        raw = self._urllib_chat_once(
+                        raw, usage = self._urllib_chat_once(
                             base_url, api_key, model, messages,
                             self.max_tokens, self.temperature, self.timeout,
                         )
@@ -639,6 +650,13 @@ class LLMClient:
                     ms = int((time.time() - t0) * 1000)
                     if pid and self.store:
                         self.store.record_provider_call_result(pid, ok=True, latency_ms=ms, json_ok=True)
+                        self.store.record_llm_usage(
+                            provider_id=pid,
+                            provider_name=ch_name,
+                            model=model,
+                            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                            completion_tokens=int(usage.get("completion_tokens") or 0),
+                        )
                     used_label = f"{ch_name} ({model})"
                     log.info("LLM 路由调用成功 channel=%s latency=%dms (第 %d 候选)", used_label, ms, idx + 1)
                     return parsed, used_label, ms

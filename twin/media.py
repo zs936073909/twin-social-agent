@@ -51,7 +51,7 @@ class MediaManager:
         hr = time.localtime().tm_hour
         cur_slot = "night" if (hr >= 19 or hr < 6) else "day"
         out = []
-        for item in self.store.list_real_catalog():
+        for item in self.store.list_real_catalog(only_real=True):
             if item["path"] in used:
                 continue
             tf = item.get("time_fit", "any")
@@ -81,11 +81,11 @@ class MediaManager:
                     return Path(c["path"])
         return Path(cands[0]["path"])
 
-    def generate_scenery_or_food(self, category: str, prompt: str, ignore_daily_cap: bool = False) -> Path | None:
+    def generate_scenery_or_food(self, category: str, prompt: str) -> Path | None:
         if not self.cfg.get("image", "enabled", True):
             return None
         max_day = int(self.cfg.get("image", "max_per_day", 3))
-        if not ignore_daily_cap and self.store.generated_count_today() >= max_day:
+        if self.store.generated_count_today() >= max_day:
             log.info("今日生图已达上限 (%d)，跳过配图", max_day)
             return None
 
@@ -193,12 +193,14 @@ class MediaManager:
                 try:
                     with urllib.request.urlopen(url_or_b64, timeout=35) as r:
                         out.write_bytes(r.read())
+                    self.store.record_photo_generated(str(out))
                     return out
                 except Exception as e:
                     log.warning("下载生成图片第 %d/3 次异常: %s", attempt + 1, e)
                     time.sleep(2)
             return None
         out.write_bytes(base64.b64decode(url_or_b64))
+        self.store.record_photo_generated(str(out))
         return out
 
     def resolve_photo(self, wxid: str, photo_spec: dict) -> tuple[Path | None, str]:
@@ -296,12 +298,14 @@ class MediaManager:
             if on_progress:
                 on_progress({"running": True, "step": f"正在调用魔搭 AI 生成第 {idx}/{count} 张：「{cap}」（约需25~45秒）...", "done": idx - 1, "total": count})
 
-            gen_path = self.generate_scenery_or_food(cat, str(sp.get("prompt") or cap), ignore_daily_cap=True)
+            gen_path = self.generate_scenery_or_food(cat, str(sp.get("prompt") or cap))
             if gen_path and gen_path.exists():
-                dst = PHOTOS_REAL / f"ai_{int(time.time())}_{idx}_{gen_path.name}"
-                dst.write_bytes(gen_path.read_bytes())
-                self.store.register_real_photo(str(dst), dst.name, cat, cap, tfit, source="ai_fill")
-                created.append({"path": str(dst), "filename": dst.name, "category": cat, "caption": cap, "source": "ai_fill"})
+                self.store.register_real_photo(str(gen_path), gen_path.name, cat, cap, tfit, source="ai_fill")
+                created.append({"path": str(gen_path), "filename": gen_path.name, "category": cat, "caption": cap, "source": "ai_fill"})
+            elif self.store.generated_count_today() >= int(self.cfg.get("image", "max_per_day", 3)):
+                if on_progress:
+                    on_progress({"running": False, "step": f"已达今日生图上限，仅补齐 {len(created)}/{count} 张（可在配置调高 max_per_day）", "done": len(created), "total": count})
+                break
 
         if on_progress:
             on_progress({"running": False, "step": f"已完成 {len(created)}/{count} 张照片补齐", "done": len(created), "total": count})

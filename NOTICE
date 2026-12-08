@@ -1,0 +1,27 @@
+Twin
+Copyright (c) 2026 Twin Contributors
+
+This product is licensed under the MIT License (see LICENSE).
+
+================================================================================
+Third-party components bundled in this distribution
+================================================================================
+
+vendor/wechatauto_fork/
+  Licensed under the Apache License, Version 2.0.
+  The full license text is retained at vendor/wechatauto_fork/LICENSE.
+  This component is used unmodified-or-forked for local WeChat database access
+  and UI automation; it is distributed under its original Apache-2.0 terms, not
+  under the MIT terms that cover the rest of this repository.
+
+  Apache-2.0 §4 obligations satisfied by:
+    - retaining vendor/wechatauto_fork/LICENSE;
+    - retaining this NOTICE file in any redistribution;
+    - marking any modified files within vendor/wechatauto_fork/ as changed.
+
+Bundled front-end assets (twin/static/vendor/) are loaded from their upstream
+distributions at runtime and are not covered by the MIT grant above; see each
+library's own license (Tailwind CSS, daisyUI, Alpine.js, bigger-picture).
+
+Bundled knowledge texts under knowledge/books/ are original summaries written
+for this project and are released under the same MIT terms.
