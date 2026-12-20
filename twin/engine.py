@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .advisor import (
+    build_facts_extract_prompt,
     build_high_dim_contact_prompt,
     build_onboard_prompt,
     build_portfolio_strategy_prompt,
@@ -66,6 +67,7 @@ class TwinEngine:
         self.kb = kb or KnowledgeBase()
         self.style = load_style(getattr(transport, "db", None), whitelist_wxids={c["wxid"] for c in store.list_contacts()})
         self.pending: dict[str, PendingBatch] = {}
+        self.drafts: dict[str, dict[str, Any]] = {}
         self._inflight: set[str] = set()
         self._recent_twin_texts: dict[str, list[tuple[float, str]]] = {}
         self._lock = threading.RLock()
@@ -126,7 +128,7 @@ class TwinEngine:
             return {"ok": False, "error": f"在微信通讯录中未找到唯一私聊联系人：{label_or_wxid}"}
 
         wxid = resolved["wxid"]
-        recent = self.transport.fetch_recent(wxid, limit=45)
+        recent = self.transport.fetch_recent(wxid, limit=int(self.cfg.get("advisor", "onboard_history", 400)))
         latest_seq = int(recent[-1]["sort_seq"]) if recent else 0
 
         contact = self.store.upsert_whitelist_contact(
@@ -227,7 +229,7 @@ class TwinEngine:
                 continue
             wxid = resolved["wxid"]
             existing = self.store.get_contact(wxid)
-            recent = self.transport.fetch_recent(wxid, limit=35)
+            recent = self.transport.fetch_recent(wxid, limit=int(self.cfg.get("advisor", "sync_history", 400)))
             latest_seq = int(recent[-1]["sort_seq"]) if recent else 0
 
             c = self.store.upsert_whitelist_contact(
@@ -471,9 +473,10 @@ class TwinEngine:
                     sort_seq=seq,
                     created_at=float(r.get("create_time") or time.time()),
                 )
-                if not self.store.auto_enabled or c["stopped"] or float(c["takeover_until"] or 0) > time.time():
+                if c["stopped"] or float(c["takeover_until"] or 0) > time.time():
                     continue
 
+                # 两种模式都只攒批：auto 模式到点自动处理，confirm 模式等本人点「生成建议」才调模型
                 now = time.time()
                 wait_s = self._compute_debounce_seconds()
                 cap_s = float(self.cfg.get("rhythm", "debounce_hard_cap", 420))
@@ -489,6 +492,7 @@ class TwinEngine:
                         )
                     else:
                         pb.messages.append({"msg_type": mtype, "content": content})
+                        pb.messages = pb.messages[-40:]
                         pb.due_at = min(pb.first_at + cap_s, max(pb.due_at, now + min(25.0, wait_s * 0.35)))
         return new_count
 
@@ -500,7 +504,11 @@ class TwinEngine:
         batch_messages: list[dict] | None = None,
         send_immediately: bool = False,
         dry_run: bool = False,
+        confirmed: bool = False,
     ) -> dict[str, Any]:
+        # 确认模式硬闸门：未经本人确认的调用一律降级为「只出草稿」，任何入口都绕不过去
+        if not dry_run and not confirmed and self.store.mode == "confirm":
+            dry_run = True
         if not dry_run:
             ready, rd = self.check_ready_to_chat()
             if not ready:
@@ -515,10 +523,99 @@ class TwinEngine:
             self._inflight.add(wxid)
 
         try:
-            return self._process_contact_turn_locked(wxid, trigger_type, batch_messages, send_immediately, dry_run)
+            res = self._process_contact_turn_locked(wxid, trigger_type, batch_messages, send_immediately, dry_run)
+            # 演练沙盒（agent_propose）的预览不进待确认队列，避免把模拟消息当成真草稿发出去
+            if dry_run and res.get("status") == "proposed" and trigger_type != "agent_propose":
+                self._remember_draft(wxid, res)
+            return res
         finally:
             with self._lock:
                 self._inflight.discard(wxid)
+
+    def _remember_draft(self, wxid: str, res: dict[str, Any]) -> None:
+        c = self.store.get_contact(wxid)
+        with self._lock:
+            self.drafts[wxid] = {
+                "wxid": wxid,
+                "label": c["label"] if c else wxid,
+                "text": " / ".join(res.get("replies") or []).strip(),
+                "strategy": str(res.get("strategy") or ""),
+                "photo_action": str(res.get("photo_action") or "none"),
+                "matched_real_photo": str(res.get("matched_real_photo") or ""),
+                "created_at": time.time(),
+            }
+
+    def drafts_view(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return sorted(self.drafts.values(), key=lambda d: d["created_at"], reverse=True)
+
+    def generate_draft(self, wxid: str, kind: str = "reply") -> dict[str, Any]:
+        """确认模式：本人点击后才调用模型生成草稿，绝不发送。kind=reply 回未处理的新消息，kind=proactive 生成主动话题。"""
+        if self.store.mode != "confirm":
+            return {"ok": False, "error": "当前为自动模式，不需要生成待确认草稿"}
+        c = self.store.get_contact(wxid)
+        if not c:
+            return {"ok": False, "error": "contact_not_found"}
+        if c["stopped"]:
+            return {"ok": False, "error": "该联系人已触发停止条件，无法生成草稿"}
+        batch: list[dict] = []
+        if kind == "reply":
+            with self._lock:
+                pb = self.pending.get(wxid)
+            batch = list(pb.messages) if pb else []
+            if not batch:
+                kind = "proactive"
+        trigger = "inbound_batch" if kind == "reply" else "proactive"
+        res = self.process_contact_turn(wxid, trigger_type=trigger, batch_messages=batch, dry_run=True)
+        return {"ok": True, **res}
+
+    def _already_landed(self, wxid: str, text: str) -> bool:
+        """回读真实微信会话尾部，判断这段话是否已经发出去过，避免「确认发送」造成重复。"""
+        norm = (text or "").strip()
+        if not norm:
+            return False
+        try:
+            rows = self.transport.fetch_recent(wxid, limit=12)
+        except Exception:
+            rows = []
+        for r in rows:
+            if r.get("sender_username") != self.transport.self_wxid:
+                continue
+            got = _clean_wx_content(str(r.get("content") or ""), str(r.get("type") or "文本")).strip()
+            if got == norm:
+                return True
+        tail = self.store.get_thread_messages(wxid, limit=6)
+        return bool(tail) and tail[-1]["direction"] in ("out_twin", "out_owner") and str(tail[-1]["content"]).strip() == norm
+
+    def confirm_send_text(self, wxid: str, text: str) -> dict[str, Any]:
+        """本人确认后发送指定文本；已落库则不重复发送。"""
+        c = self.store.get_contact(wxid)
+        if not c:
+            return {"ok": False, "error": "contact_not_found"}
+        text = (text or "").strip()
+        if not text:
+            return {"ok": False, "error": "发送内容为空"}
+        if self._already_landed(wxid, text):
+            with self._lock:
+                self.pending.pop(wxid, None)
+                self.drafts.pop(wxid, None)
+            return {"ok": True, "deduped": True, "message": "该内容已在会话中，未重复发送"}
+        self._mark_twin_sent(wxid, text)
+        ok, msg = self.transport.send_text(wxid, c["label"], text)
+        if not ok:
+            return {"ok": False, "error": msg}
+        self.store.record_message(wxid=wxid, direction="out_twin", content=text, msg_type="文本")
+        self.store.set_takeover(wxid, 0, "")
+        with self._lock:
+            self.pending.pop(wxid, None)
+            self.drafts.pop(wxid, None)
+        return {"ok": True, "message": msg}
+
+    def dismiss_draft(self, wxid: str) -> dict[str, Any]:
+        with self._lock:
+            self.drafts.pop(wxid, None)
+            self.pending.pop(wxid, None)
+        return {"ok": True}
 
     def _process_contact_turn_locked(
         self,
@@ -550,7 +647,7 @@ class TwinEngine:
             )
             return {"status": "stopped_on_refusal", "alert_id": aid, "llm_called": False}
 
-        thread_msgs = self.store.get_thread_messages(wxid, limit=int(self.cfg.get("advisor", "history_window", 36)))
+        thread_msgs = self.store.get_thread_messages(wxid, limit=int(self.cfg.get("advisor", "history_window", 120)))
         cold_reason = detect_sustained_coldness(thread_msgs, int(c["unanswered_proactive"]))
         if cold_reason and not dry_run:
             self.store.mark_stopped(wxid, True, cold_reason)
@@ -733,6 +830,10 @@ class TwinEngine:
             self.store.mark_stopped(wxid, True, esc_reason)
 
         missing_q = str(plan.get("missing_fact_question") or "").strip()
+        if missing_q and self.store.mode == "auto":
+            # 自动模式从不向本人索要确认：缺事实就按现有信息直接推进，不弹提问、不等回答
+            log.info("[auto] %s 缺少事实「%s」，自动模式不向本人确认，直接继续", c["label"], missing_q)
+            missing_q = ""
         leak_err = check_cross_contact_leak(replies, wxid, self.store.list_contacts())
         if leak_err:
             esc_needed = True
@@ -762,7 +863,8 @@ class TwinEngine:
                 kind=esc_kind or "invite_meet_relation",
                 summary=esc_reason or "触发底线升级，请本人处理",
                 trigger_messages="\n".join(inbound_texts),
-                draft_reply=draft,
+                # 自动模式只通知不索要确认；确认模式才把草稿交给本人拍板
+                draft_reply=draft if self.store.mode == "confirm" else "",
                 decision_id=did,
             )
             return {
@@ -802,6 +904,10 @@ class TwinEngine:
             self._mark_twin_sent(wxid, bubble)
             ok, msg = self.transport.send_text(wxid, c["label"], bubble)
             if not ok:
+                if self.store.mode == "auto":
+                    # 自动模式不向本人确认，仅留日志
+                    log.warning("[auto] %s 发送未确认，已停止防重发：%s", c["label"], msg)
+                    return {"status": "send_failed", "error": msg, "sent_bubbles": sent_bubbles}
                 aid = self.store.create_alert(
                     wxid=wxid,
                     label=c["label"],
@@ -849,6 +955,37 @@ class TwinEngine:
             "decision_items": decision_items,
             "plan": plan,
         }
+
+    def backfill_contact_facts(self, wxid: str) -> dict[str, Any]:
+        """一次性把历史聊天里她亲口说过的具体事实抽成永久记忆，避免以后重复问已知的事。"""
+        c = self.store.get_contact(wxid)
+        if not c:
+            return {"ok": False, "error": "contact_not_found"}
+        depth = int(self.cfg.get("advisor", "backfill_history", 400))
+        for r in self.transport.fetch_recent(wxid, limit=depth):
+            if r.get("type") == "系统消息":
+                continue
+            self.store.record_message(
+                wxid=wxid,
+                direction="out_owner" if r.get("sender_username") == self.transport.self_wxid else "in",
+                content=_clean_wx_content(str(r.get("content") or ""), str(r.get("type") or "文本")),
+                msg_type=str(r.get("type") or "文本"),
+                local_id=int(r.get("local_id") or 0),
+                sort_seq=int(r.get("sort_seq") or 0),
+                created_at=float(r.get("create_time") or time.time()),
+                is_history=True,
+            )
+        thread = self.store.get_thread_messages(wxid, limit=depth)
+        if not thread:
+            return {"ok": False, "error": "暂无历史聊天记录可抽取"}
+        try:
+            obj, model_used, _ = self.llm.call_json(build_facts_extract_prompt(c["label"], thread))
+        except LLMExhaustedError as e:
+            return {"ok": False, "error": str(e)}
+        facts = [str(x).strip() for x in (obj.get("facts") or []) if str(x).strip()]
+        if facts:
+            self.store.apply_profile_patch(wxid=wxid, patch={"add_preferences": facts})
+        return {"ok": True, "facts": facts, "model_used": model_used}
 
     def answer_missing_fact_and_resume(self, alert_id: int, fact_answer: str) -> dict[str, Any]:
         alert = self.store.get_alert(alert_id)
@@ -899,6 +1036,9 @@ class TwinEngine:
     # ---------------- 常驻主循环 ----------------
     def tick(self) -> None:
         self.poll_once()
+        # 确认模式：后台只同步消息，绝不调用模型、绝不发送；草稿由本人点「生成建议」才生成
+        if self.store.mode == "confirm":
+            return
         # 零浪费后台半开自愈：仅对冷却已到期的故障渠道探测恢复，绝不对健康渠道烧钱
         self.llm.maybe_probe_failed_channels()
         # 硬性准入闸门：未接通模型、未完成人格画像或相册策略未配时，严禁开启自动聊天

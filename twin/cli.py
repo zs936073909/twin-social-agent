@@ -35,6 +35,20 @@ def setup_logging(quiet_stdout: bool = False) -> None:
     )
 
 
+def _ancestor_pids(my_pid: int) -> set[int]:
+    """本进程及其全部祖先。venv 的 python.exe 是启动器，会再派生真正的解释器子进程，
+    两者命令行完全一致；若不排除，进程会把自己那条启动链当成旧实例杀掉。"""
+    out: set[int] = {my_pid}
+    try:
+        proc: psutil.Process | None = psutil.Process(my_pid)
+        while proc is not None:
+            out.add(proc.pid)
+            proc = proc.parent()
+    except psutil.Error:
+        pass
+    return out
+
+
 def _twin_daemon_pids(my_pid: int) -> list[int]:
     """扫描出真正在跑 `python -m twin run` 的进程（按命令行精确匹配，绝不误杀无关 python）。"""
     pids: list[int] = []
@@ -59,13 +73,14 @@ def _twin_daemon_pids(my_pid: int) -> list[int]:
 def stop_existing_daemon() -> bool:
     """若已有旧的 twin run 实例占用端口，先干净终止它，避免双实例冲突。"""
     my_pid = os.getpid()
-    pids = set(_twin_daemon_pids(my_pid))
+    protected = _ancestor_pids(my_pid)
+    pids = set(_twin_daemon_pids(my_pid)) - protected
     if PID_FILE.exists():
         try:
             recorded = json.loads(PID_FILE.read_text(encoding="utf-8"))
             if isinstance(recorded, dict) and recorded.get("pid"):
                 pid = int(recorded["pid"])
-                if pid != my_pid:
+                if pid not in protected:
                     p = psutil.Process(pid)
                     if p.create_time() == float(recorded.get("create_time") or 0):
                         pids.add(pid)

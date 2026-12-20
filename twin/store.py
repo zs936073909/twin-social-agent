@@ -257,7 +257,7 @@ class Store:
             self._conn.executescript(SCHEMA)
             self._migrate()
             # 初始化默认开关：自动值守默认开，关掉页面同时退出后台默认开
-            self._conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('auto_enabled','1')")
+            self._conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('auto_enabled','0')")
             self._conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('exit_on_window_close','1')")
             self._conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('llm_routing_strategy','priority')")
             self._conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('llm_auto_probe_failed','1')")
@@ -292,7 +292,12 @@ class Store:
 
     @property
     def auto_enabled(self) -> bool:
-        return self.get_kv("auto_enabled", "1") == "1"
+        return self.get_kv("auto_enabled", "0") == "1"
+
+    @property
+    def mode(self) -> str:
+        """两种严格分离的运行模式：confirm=只出草稿等本人确认；auto=自主发送且从不向本人确认。"""
+        return "auto" if self.auto_enabled else "confirm"
 
     @property
     def exit_on_window_close(self) -> bool:
@@ -1109,7 +1114,7 @@ class Store:
                 if p and p not in prefs:
                     prefs.append(p)
                     changed.append(f"偏好+{p[:18]}")
-            prefs = prefs[-25:]
+            prefs = prefs[-60:]
 
             hyps = list(c["hypotheses"])
             for h in patch.get("hypotheses") or []:

@@ -291,15 +291,15 @@
     </div>
 
     <div class="ml-auto flex items-center gap-2 shrink-0">
-      <!-- 总开关 -->
-      <button class="b"
-              :class="!state.readiness.ready ? 'b-warn' : (state.auto_enabled ? 'b-ok' : 'b-sec')"
-              @click="toggleMasterSwitch()"
-              :title="!state.readiness.ready ? '完成三步准入后解锁聊天' : (state.auto_enabled ? '点击暂停自动值守' : '点击开启自动值守')">
-        <span class="dot" :class="!state.readiness.ready ? 'dot-warn' : (state.auto_enabled ? 'dot-ok' : '')"></span>
-        <span x-show="!state.readiness.ready">准入未完成 · 聊天已锁定</span>
-        <span x-show="state.readiness.ready && state.auto_enabled">自动值守运行中</span>
-        <span x-show="state.readiness.ready && !state.auto_enabled">自动聊天已暂停</span>
+      <!-- 模式切换：确认模式只出草稿等本人确认；自动模式自主发送且从不向本人确认 -->
+      <div class="seg" x-show="state.readiness.ready"
+           title="确认模式：后台只同步消息，你点「生成建议」才出草稿，你点「确认发送」才真的发出去&#10;自动模式：到点自主发送，不会向你确认">
+        <span class="seg-i" :class="state.mode === 'confirm' ? 'on' : ''" @click="setMode('confirm')">确认模式</span>
+        <span class="seg-i" :class="state.mode === 'auto' ? 'on' : ''" @click="setMode('auto')">自动模式</span>
+      </div>
+      <button class="b b-warn" x-show="!state.readiness.ready" disabled>
+        <span class="dot dot-warn"></span>
+        <span>准入未完成 · 聊天已锁定</span>
       </button>
 
       <!-- 关窗即退 -->
@@ -923,6 +923,31 @@
               </div>
             </div>
 
+            <div x-show="state.drafts && state.drafts.length > 0"
+                 class="pnl border-acc/40 shrink-0 max-h-72 overflow-y-auto thin-scroll">
+              <div class="px-3 py-2 border-b border-line flex items-center justify-between">
+                <span class="text-xs font-semibold text-acc">待你确认的草稿（未发送）</span>
+                <span class="chip chip-acc mono" x-text="state.drafts.length"></span>
+              </div>
+              <div class="p-2.5 space-y-2">
+                <template x-for="d in state.drafts" :key="d.wxid">
+                  <div class="bg-bg rounded border border-line p-2.5 text-xs space-y-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-medium truncate" x-text="d.label"></span>
+                      <span class="text-2xs text-t3 mono shrink-0" x-text="fmtTime(d.created_at)"></span>
+                    </div>
+                    <div x-show="d.strategy" class="text-2xs text-t3" x-text="'打法：' + d.strategy"></div>
+                    <input type="text" class="fld" x-model="draftTexts[d.wxid]"/>
+                    <div class="flex items-center gap-1.5">
+                      <button class="b b-xs b-pri" @click="sendDraft(d.wxid)">确认发送</button>
+                      <button class="b b-xs b-sec" @click="generateDraft(d.wxid, 'reply')">重新生成</button>
+                      <button class="b b-xs b-gho" @click="dismissDraft(d.wxid)">放弃</button>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
             <div class="pnl flex-1 flex flex-col min-h-0">
               <div class="px-3 py-2 border-b border-line flex items-center justify-between gap-2">
                 <span class="sub-t">多线推进列表</span>
@@ -961,8 +986,9 @@
 
                     <template x-if="state.pending[c.wxid]">
                       <div class="mt-2 pt-2 border-t border-line flex items-center justify-between text-2xs text-warn">
-                        <span class="mono" x-text="'攒 ' + state.pending[c.wxid].count + ' 条 · ' + Math.max(0, Math.round(state.pending[c.wxid].due_in)) + 's'"></span>
-                        <button class="b b-xs b-warn" @click.stop="flushContact(c.wxid)">立即回</button>
+                        <span class="mono" x-text="state.mode === 'confirm' ? ('新消息 ' + state.pending[c.wxid].count + ' 条 · 等你点') : ('攒 ' + state.pending[c.wxid].count + ' 条 · ' + Math.max(0, Math.round(state.pending[c.wxid].due_in)) + 's')"></span>
+                        <button class="b b-xs b-warn" @click.stop="flushContact(c.wxid)"
+                                x-text="state.mode === 'confirm' ? '生成建议' : '立即回'"></button>
                       </div>
                     </template>
                   </div>
@@ -991,8 +1017,12 @@
                         :disabled="!state.readiness.ready || state.inflight.includes(curWxid)"
                         @click="sendProactive(curWxid)">
                   <span x-show="state.inflight.includes(curWxid)" class="spin"></span>
-                  <span x-text="state.inflight.includes(curWxid) ? '发送中…' : '主动发 1 句'"></span>
+                  <span x-text="state.inflight.includes(curWxid) ? '生成中…' : (state.mode === 'confirm' ? '生成主动草稿' : '主动发 1 句')"></span>
                 </button>
+                <button class="b b-xs b-sec" x-show="state.mode === 'confirm'"
+                        :disabled="!state.readiness.ready || state.inflight.includes(curWxid)"
+                        @click="backfillFacts(curWxid)"
+                        title="把历史聊天里她亲口说过的事实抽成永久记忆，以后不会再重复问">补记她的事实</button>
               </div>
             </div>
 
@@ -1807,6 +1837,8 @@ function twinApp() {
     photoLoading: {},
     alertFacts: {},
     alertDrafts: {},
+    draftTexts: {},
+    draftStamp: {},
     confirmBox: { open: false, title: '', message: '', confirmText: '确认', danger: true, _resolve: null },
 
     busyStyle: false,
@@ -1839,6 +1871,8 @@ function twinApp() {
     state: {
       self_nickname: '',
       auto_enabled: false,
+      mode: 'confirm',
+      drafts: [],
       exit_on_window_close: true,
       readiness: { ready: false, llm_ready: false, llm_healthy_count: 0, llm_enabled_count: 0, llm_untested_count: 0, persona_ready: false, photos_ready: false, photo_count: 0, real_photo_count: 0, ai_photo_count: 0, on_demand_ai_ready: false, min_photos: 1, deficit: 1, missing: [] },
       photo_policy: { allow_on_demand_ai: true, configured: false, food_pref: '', scene_pref: '', vibe_pref: '' },
@@ -2074,6 +2108,12 @@ function twinApp() {
 
         for (const a of (st.alerts || [])) {
           if (a.draft_reply && this.alertDrafts[a.id] === undefined) this.alertDrafts[a.id] = a.draft_reply;
+        }
+        for (const d of (st.drafts || [])) {
+          if (this.draftStamp[d.wxid] !== d.created_at) {
+            this.draftStamp[d.wxid] = d.created_at;
+            this.draftTexts[d.wxid] = d.text;
+          }
         }
         this.syncPhotoUrls();
 
@@ -2655,27 +2695,31 @@ function twinApp() {
       return '待检测';
     },
 
-    /* ---------------- 总开关 / 退出策略 / 关机 ---------------- */
-    async toggleMasterSwitch() {
+    /* ---------------- 模式切换：确认模式 / 自动模式 ---------------- */
+    async setMode(mode) {
       if (!this.state.readiness.ready) {
         this.notify(this.state.readiness.missing[0], 'warn');
         this.view = !this.state.readiness.llm_ready ? 'providers' : (!this.state.readiness.persona_ready ? 'persona' : 'photos');
         return;
       }
+      if (mode === this.state.mode) return;
       try {
-        const r = await this.api('/api/master_switch', { enabled: !this.state.auto_enabled });
+        const r = await this.api('/api/master_switch', { enabled: mode === 'auto' });
         if (!r.ok) { this.notify(r.error || '切换失败', 'warn'); return; }
-        this.notify(r.auto_enabled ? '已开启全自动多线值守' : '已暂停自动聊天', 'ok');
+        this.notify(mode === 'auto' ? '已切到自动模式：到点自主发送，不会再向你确认' : '已切到确认模式：只出草稿，你点确认才发送', 'ok');
         await this.poll();
       } catch (e) {
-        this.fail(e, '切换总开关失败');
+        this.fail(e, '切换模式失败');
       }
+    },
+    async toggleMasterSwitch() {
+      await this.setMode(this.state.mode === 'auto' ? 'confirm' : 'auto');
     },
     async unlockAndGoChat() {
       try {
-        const r = await this.api('/api/master_switch', { enabled: true });
+        const r = await this.api('/api/master_switch', { enabled: false });
         if (!r.ok) { this.notify(r.error || '解锁失败', 'err'); return; }
-        this.notify('准入达标，已自动开启微信分身', 'ok');
+        this.notify('准入达标，已进入确认模式：草稿由你点确认才发送', 'ok');
         await this.poll();
         this.view = 'chat';
       } catch (e) {
@@ -2830,10 +2874,14 @@ function twinApp() {
       }
     },
     async sendProactive(wxid) {
-      this.notify('正在生成单句推进消息…', 'info');
+      const confirmMode = this.state.mode === 'confirm';
+      this.notify(confirmMode ? '正在生成主动话题草稿（不会发送）…' : '正在生成单句推进消息…', 'info');
       try {
         const r = await this.api('/api/proactive', { wxid });
-        if (r.status === 'sent') this.notify('已发出：' + (r.sent_bubbles || []).join(' '), 'ok');
+        if (confirmMode) {
+          if (r.ok === false) { this.notify(r.error || '生成草稿失败', 'warn'); return; }
+          this.notify('草稿已生成，请确认后再发送', 'ok');
+        } else if (r.status === 'sent') this.notify('已发出：' + (r.sent_bubbles || []).join(' '), 'ok');
         else this.notify(r.error || ('状态：' + r.status), 'warn');
         await this.poll();
       } catch (e) {
@@ -2842,10 +2890,61 @@ function twinApp() {
     },
     async flushContact(wxid) {
       try {
-        await this.api('/api/flush', { wxid });
+        const r = await this.api('/api/flush', { wxid });
+        if (this.state.mode === 'confirm') {
+          if (r.ok === false) this.notify(r.error || '生成草稿失败', 'warn');
+          else this.notify('草稿已生成，请确认后再发送', 'ok');
+        }
         await this.poll();
       } catch (e) {
         this.fail(e, '立即回复失败');
+      }
+    },
+    /* ---------------- 确认模式：草稿（点了才生成，确认才发送） ---------------- */
+    async generateDraft(wxid, kind) {
+      this.notify('正在生成草稿（不会发送）…', 'info');
+      try {
+        const r = await this.api('/api/draft/generate', { wxid, kind });
+        if (r.ok === false) { this.notify(r.error || '生成草稿失败', 'warn'); return; }
+        if (r.status === 'escalated_preview') this.notify('触发底线，草稿已转交你本人处理', 'warn');
+        else if (r.status === 'waiting_fact_preview') this.notify('缺一条你的真实经历，已生成待答提醒', 'warn');
+        else this.notify('草稿已生成，确认后才会发送', 'ok');
+        await this.poll();
+      } catch (e) {
+        this.fail(e, '生成草稿失败');
+      }
+    },
+    async sendDraft(wxid) {
+      const v = (this.draftTexts[wxid] || '').trim();
+      if (!v) { this.notify('草稿内容为空', 'warn'); return; }
+      try {
+        const r = await this.api('/api/draft/send', { wxid, text: v });
+        if (r.ok === false) { this.notify(r.error || '发送失败', 'err'); return; }
+        this.notify(r.deduped ? '这条已经在会话里，没有重复发送' : '已发送', 'ok');
+        await this.poll();
+      } catch (e) {
+        this.fail(e, '发送草稿失败');
+      }
+    },
+    async dismissDraft(wxid) {
+      try {
+        await this.api('/api/draft/dismiss', { wxid });
+        this.notify('已放弃这条草稿', 'info');
+        await this.poll();
+      } catch (e) {
+        this.fail(e, '放弃草稿失败');
+      }
+    },
+    async backfillFacts(wxid) {
+      this.notify('正在从历史聊天里抽取她说过的事实…', 'info');
+      try {
+        const r = await this.api('/api/contact/backfill_facts', { wxid });
+        if (r.ok === false) { this.notify(r.error || '抽取失败', 'warn'); return; }
+        const n = (r.facts || []).length;
+        this.notify(n ? `已记下 ${n} 条她的事实，以后不会再重复问` : '历史里没找到新的具体事实', 'ok');
+        await this.poll();
+      } catch (e) {
+        this.fail(e, '抽取事实失败');
       }
     },
     async solveFactAlert(id) {
@@ -2854,7 +2953,7 @@ function twinApp() {
       try {
         await this.api('/api/alert/fact', { alert_id: id, answer: v });
         this.alertFacts[id] = '';
-        this.notify('已补入事实库并自动回复', 'ok');
+        this.notify(this.state.mode === 'confirm' ? '已补入事实库，草稿已生成，等你确认才发送' : '已补入事实库并自动回复', 'ok');
         await this.poll();
       } catch (e) {
         this.fail(e, '补入事实失败');

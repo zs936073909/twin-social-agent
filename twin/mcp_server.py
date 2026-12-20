@@ -456,7 +456,7 @@ class TwinMCPHandler:
                 }
 
             thread_msgs = self.store.get_thread_messages(
-                wxid, limit=int(self.cfg.get("advisor", "history_window", 36))
+                wxid, limit=int(self.cfg.get("advisor", "history_window", 120))
             )
             recent_in = [m["content"] for m in thread_msgs[-6:] if m.get("direction") == "in"]
 
@@ -527,6 +527,9 @@ class TwinMCPHandler:
                         "ok": False,
                         "error": "照片不在已登记的真实相册中，拒绝发送（请先用 twin_update_owner_profile.register_photos 登记）",
                     }
+
+            if self.engine._already_landed(wxid, txt):
+                return {"ok": True, "deduped": True, "message": "该内容已在会话中，未重复发送", "sent_text": ""}
 
             self.engine._mark_twin_sent(wxid, txt)
             ok, msg = self.transport.send_text(wxid, c["label"], txt)

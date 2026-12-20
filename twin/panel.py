@@ -185,6 +185,8 @@ class PanelServer:
                         "now": now,
                         "self_nickname": getattr(eng.transport, "self_nickname", ""),
                         "readiness": readiness,
+                        "mode": eng.store.mode,
+                        "drafts": eng.drafts_view(),
                         "auto_enabled": eng.store.auto_enabled and readiness["ready"],
                         "exit_on_window_close": eng.store.exit_on_window_close,
                         "photo_gen_status": eng.photo_gen_status,
@@ -302,7 +304,7 @@ class PanelServer:
                                 "readiness": rd,
                             })
                     eng.store.set_kv("auto_enabled", "1" if want_on else "0")
-                    return self._send_json({"ok": True, "auto_enabled": eng.store.auto_enabled})
+                    return self._send_json({"ok": True, "auto_enabled": eng.store.auto_enabled, "mode": eng.store.mode})
 
                 if p == "/api/exit_policy":
                     eng.store.set_kv("exit_on_window_close", "1" if body.get("exit_on_close") else "0")
@@ -497,18 +499,28 @@ class PanelServer:
                     al = eng.store.get_alert(aid)
                     if not al or not txt:
                         return self._send_json({"ok": False}, 400)
-                    c = eng.store.get_contact(al["wxid"])
-                    eng._mark_twin_sent(al["wxid"], txt)
-                    ok, msg = eng.transport.send_text(al["wxid"], c["label"] if c else al["label"], txt)
-                    if ok:
-                        eng.store.record_message(al["wxid"], "out_owner", txt, "文本")
-                        eng.store.set_takeover(al["wxid"], 0, "")
+                    res = eng.confirm_send_text(al["wxid"], txt)
+                    if res.get("ok"):
                         eng.store.resolve_alert(aid, f"本人确认发送：{txt}", mark_intervened=True)
-                    return self._send_json({"ok": ok, "message": msg})
+                    return self._send_json(res)
 
                 if p == "/api/alert/dismiss":
                     eng.store.resolve_alert(int(body["alert_id"]), "本人已知悉并自行处理", mark_intervened=True)
                     return self._send_json({"ok": True})
+
+                if p == "/api/draft/generate":
+                    return self._send_json(eng.generate_draft(str(body["wxid"]), str(body.get("kind") or "reply")))
+
+                if p == "/api/draft/send":
+                    wxid = str(body["wxid"])
+                    txt = str(body.get("text") or "").strip()
+                    return self._send_json(eng.confirm_send_text(wxid, txt))
+
+                if p == "/api/draft/dismiss":
+                    return self._send_json(eng.dismiss_draft(str(body["wxid"])))
+
+                if p == "/api/contact/backfill_facts":
+                    return self._send_json(eng.backfill_contact_facts(str(body["wxid"])))
 
                 if p == "/api/takeover":
                     wxid = str(body["wxid"])
@@ -521,6 +533,9 @@ class PanelServer:
 
                 if p == "/api/flush":
                     wxid = str(body["wxid"])
+                    if eng.store.mode == "confirm":
+                        # 确认模式：点一下只生成草稿，绝不发送
+                        return self._send_json(eng.generate_draft(wxid, "reply"))
                     with eng._lock:
                         pb = eng.pending.pop(wxid, None)
                     if pb:
@@ -528,7 +543,10 @@ class PanelServer:
                     return self._send_json({"status": "nothing_pending"})
 
                 if p == "/api/proactive":
-                    return self._send_json(eng.process_contact_turn(str(body["wxid"]), "proactive", []))
+                    wxid = str(body["wxid"])
+                    if eng.store.mode == "confirm":
+                        return self._send_json(eng.generate_draft(wxid, "proactive"))
+                    return self._send_json(eng.process_contact_turn(wxid, "proactive", []))
 
                 if p == "/api/review":
                     return self._send_json(eng.run_daily_review())

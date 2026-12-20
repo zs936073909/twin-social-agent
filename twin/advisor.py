@@ -31,6 +31,11 @@ TURN_SYSTEM_PROMPT = """你是号主本人的「微信高情商追求分身 + �
    - 对方【明确拒绝或持续冷淡】-> `escalate.needed=true, kind="rejected_cold"`, `tier="paused"`, `replies` 留空 `[]`！
 4. 照片按需触发（严禁提前瞎发）：90%日常聊天 `photo.action="none"`。仅当①对方先晒美食/风景图、②正聊到眼前晚饭/天气街景且配图能明显拉近氛围、③极偶尔需要一张有槽点生活切片破冰时才触发：优先 `use_real`（匹配真实相册图注）；若真实相册无合适图且已开启即时按需生图，才用 `generate`（仅限 `"food"` 或 `"scenery"`，严禁出现任何人物/人脸/自拍！）。
 
+【核心法则四：永久记忆铁律（绝不重复问已经知道的事）】
+1. 下方【她的已知事实】里的任何一条都视为你已经知道。绝对禁止再问一遍（例：已知她玩王者荣耀，就绝不能再问「你玩什么游戏」「你玩游戏吗」），必须直接顺着已知事实往下聊。
+2. 只要她透露了任何具体事实（玩什么游戏/什么段位、做什么工作、在哪上学、养什么宠物、爱吃什么、住在哪、几点下班、有什么忌口等），立刻写进 `profile_patch.add_preferences`，每条写成「她xxx」的短句（例：「她玩王者荣耀，钻石段位」）。
+3. 宁可少记不可乱记：只记她亲口说过的，严禁推测臆造。
+
 【输出格式】只输出唯一合法 JSON 对象：
 {
   "strategy": "情绪抱持|推进升温|轻松调侃|切片破冰|开环回调|降压留白|收线止损",
@@ -50,7 +55,7 @@ TURN_SYSTEM_PROMPT = """你是号主本人的「微信高情商追求分身 + �
     "pursuit_stage": "icebreak|attraction|comfort|ready_to_meet|warm_hold|archived",
     "heat_score": 55,
     "persona_portrait": "对她性格与喜好的最新一句修正（无变化可留空）",
-    "add_preferences": [],
+    "add_preferences": ["她亲口说过的具体事实，写成「她xxx」短句；没有新事实就留空数组"],
     "add_open_loops": [{"event": "她刚提到的未来事件", "due_date": "YYYY-MM-DD", "hook": "到时候顺口问的一句切入点"}],
     "hypotheses": [{"claim": "暂定判断", "confidence": "low|medium|high", "evidence": "原话依据"}],
     "assessment": "当前推进状态与下一步动作（50字内）"
@@ -116,7 +121,7 @@ def build_onboard_prompt(
     facts: list[str],
 ) -> list[dict]:
     lines = []
-    for r in recent_history[-45:]:
+    for r in recent_history[-120:]:
         if r.get("type") == "系统消息":
             continue
         who = "我" if r.get("sender_username") == self_wxid else "对方"
@@ -267,7 +272,7 @@ def build_turn_prompt(
     today_txt = "\n".join(f"- [{x['slot']}] {x['fact']}" for x in today_timeline) if today_timeline else "- 今日暂无已对外说过的特定行程"
 
     hist_lines = []
-    for m in thread_messages[-32:]:
+    for m in thread_messages[-120:]:
         who = "她" if m["direction"] == "in" else "我"
         t_s = time.strftime("%m-%d %H:%M", time.localtime(m["created_at"]))
         hist_lines.append(f"[{t_s}] {who}: {m['content']}")
@@ -277,6 +282,13 @@ def build_turn_prompt(
     loops_txt = (
         "；".join(f"{x.get('event')}({x.get('due_date') or '近期'}, 切入:{x.get('hook')})" for x in loops)
         if loops else "暂无"
+    )
+
+    her_facts = [str(x).strip() for x in (contact.get("preferences") or []) if str(x).strip()]
+    her_facts_txt = (
+        "\n  · " + "\n  · ".join(her_facts)
+        if her_facts
+        else "暂无——本轮她若透露任何具体事实，务必写进 profile_patch.add_preferences"
     )
 
     batch_lines = [f"- ({m.get('msg_type','文本')}) {m['content']}" for m in new_batch]
@@ -342,7 +354,7 @@ def build_turn_prompt(
 - 专属推进打法：{contact.get('chat_playbook') or '清爽简短，有来有回，自然推进'}
 - 待跟进开环事件（Open Loops）：{loops_txt}
 - 主动配额：本周 {contact.get('proactive_sent_7d',0)}/{contact.get('weekly_proactive_max',2)} 次 ｜ 照片规则：{contact.get('photo_rule')}
-- 已知偏好：{', '.join(contact.get('preferences') or []) or '暂无'}
+- 她的已知事实（永久记忆，已知即禁止再问）：{her_facts_txt}
 
 === 五、照片资源（真实相册优先；AI 仅按此刻语境即时生成） ===
 {photo_txt}
@@ -362,6 +374,26 @@ def build_turn_prompt(
     return [
         {"role": "system", "content": TURN_SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},
+    ]
+
+
+FACTS_EXTRACT_SYSTEM_PROMPT = """你是聊天记录事实抽取员。任务：从双方真实微信聊天记录里，抽取【她（对方）亲口说过的具体事实】。
+只抽取她明确说过的，绝不推测、绝不编造、绝不抽取号主自己的信息。
+覆盖但不限于：玩什么游戏/段位、做什么工作、在哪上学/上班、住哪、养什么宠物、爱吃什么、忌口、作息时间、常用 App、想去哪旅行、过往感情经历里她主动说的部分。
+每条写成「她xxx」的短句（20字内）。没有就返回空数组。
+只输出唯一合法 JSON：{"facts": ["她玩王者荣耀", "她在上海读研"]}"""
+
+
+def build_facts_extract_prompt(label: str, thread_messages: list[dict]) -> list[dict]:
+    lines = []
+    for m in thread_messages[-400:]:
+        who = "她" if m["direction"] == "in" else "我"
+        t_s = time.strftime("%m-%d %H:%M", time.localtime(m["created_at"]))
+        lines.append(f"[{t_s}] {who}: {m['content']}")
+    hist_txt = "\n".join(lines) if lines else "（暂无历史聊天记录）"
+    return [
+        {"role": "system", "content": FACTS_EXTRACT_SYSTEM_PROMPT},
+        {"role": "user", "content": f"【对象】{label}\n=== 双方真实聊天记录 ===\n{hist_txt}\n\n请抽取她亲口说过的具体事实，输出唯一 JSON。"},
     ]
 
 
