@@ -84,6 +84,11 @@ flowchart LR
 - **逐张独立标注真图 + 零预生冗余 AI 图**：一次上传 `N` 张照片展开 `N` 张独立标签卡片；AI 生图仅在聊天确实需要美食/风景照且无匹配真图时现场按需生成（硬性拦截任何人物与自拍）；
 - **四重防轰炸与三底线锁**：默认单气泡极简短句、同义去重、36h 防连环追发、跨人防串线防火墙；仅在「本人手动接管」「涉及线下邀约/见面/确认关系」「对方明确拒绝或持续冷淡（0 调用止损）」三种底线介入。
 
+### 5. 确认模式 / 自动模式严格分离
+- **确认模式（默认）**：后台只同步消息、不调用模型；本人在控制台点「生成建议」才生成草稿，再点「确认发送」才发出。引擎层设有硬闸门，任何入口（面板、MCP、定时器）在未经本人确认时都只能出草稿，绕不过去。
+- **自动模式**：需显式开启，开启后到点自主发送、不再向本人询问。
+- **与同类项目的差异**：本项目的「读取对话 → 分析 → 草稿 → 本人确认」思路与 [狗头军师](https://github.com/shengjidaguai-china/goutoujunshi) / [狗头军师 Chat](https://github.com/shengjidaguai-china/goutoujunshi-chat) 同源；Twin 的增量在于确定性量化情感遥测（RI / LSS / CWI / IB / 五维雷达）、10 本书本地 BGE 向量 RAG、多供应商故障转移路由，以及可供外部 Agent 实时巡检与热整改的原生 MCP 桥接。
+
 ---
 
 ## 快速开始（一分钟上手）
@@ -94,7 +99,7 @@ flowchart LR
 
 ### 1. 克隆并一键初始化
 ```powershell
-git clone https://github.com/<your-username>/twin-social-agent.git
+git clone https://github.com/zs936073909/twin-social-agent.git
 cd twin-social-agent
 .\setup.bat
 ```
@@ -134,3 +139,7 @@ cd twin-social-agent
 - **本地隐私优先**：所有聊天记录、SQLite 数据库、密钥与个人照片均仅保存在你本机磁盘，`.gitignore` 已默认强隔离一切敏感数据，绝不上传任何第三方统计服务器。
 - **正向情感伦理边界**：本项目明确反对并剔除了任何精神打压、冷暴力、情感虐待、虚假人设欺骗与强行骚扰；内置「明确拒绝立即 0 调用停机」「线下见面与关系确认交由本人拍板」硬锁，倡导真诚、松弛、边界清晰、双向互惠的亲密关系沟通。
 - **致谢开源生态**：微信底层能力基于 [wechatauto-replica](vendor/wechatauto_fork/LICENSE) 本地分支改进；本地语义向量基于 `BAAI/bge-small-zh-v1.5`；零构建界面采用 `Tailwind CSS`、`daisyUI`、`Alpine.js` 与 `bigger-picture`。
+
+## 贡献与参与
+
+欢迎提交 Issue 或 PR。新成员可以从带有 `good first issue` 标签的任务开始（见 [Issues](https://github.com/zs936073909/twin-social-agent/issues)），例如为确认模式补充离线冒烟测试、完善 Windows 高 DPI 适配或扩充书库策略段。
