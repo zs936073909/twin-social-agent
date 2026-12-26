@@ -282,8 +282,9 @@ class OpenLoop:
         created = _safe_float(self.created_at, 0.0)
         self.created_at = created if 0 < created < 1e13 else now
         updated = _safe_float(self.updated_at, 0.0)
-        self.updated_at = updated if updated > 0 else self.created_at
-        self.done_at = max(0.0, _safe_float(self.done_at, 0.0))
+        self.updated_at = updated if 0 < updated < 1e13 else self.created_at
+        done_at = _safe_float(self.done_at, 0.0)
+        self.done_at = done_at if 0 < done_at < 1e13 else 0.0
         if not self.id:
             self.id = generate_open_loop_id(self.created_at)
         if self.status not in OPEN_LOOP_STATUSES:

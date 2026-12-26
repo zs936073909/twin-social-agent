@@ -1333,11 +1333,11 @@ def test_privacy_r3_nested_tuple_cycles_mappingproxy_space_and_0086() -> None:
     assert red_mp["secret"] == "[[PII_SECRET_1]]"
     assert restore_payload(red_mp, vault_mp) == dict(mp)
 
-    # 4. has_space 前置数字边界与 has_hyphen 对称（不截断 21/18 位空格分组串）
+    # 4. has_space 前置数字边界与 has_hyphen 对称（拦截 >=4 位数字前导，避免误伤转账金额/时间/日期后的真实卡号）
     for seq_num in (
         "12345 6222 0212 3456 7894",
         "１２３４５ ６２２２ ０２１２ ３４５６ ７８９４",
-        "12 6222 0212 3456 7894",
+        "1234 6222 0212 3456 7894",
     ):
         r, v, h = redact_text(seq_num)
         assert r == seq_num and v == {} and h == 0
@@ -1563,3 +1563,213 @@ def test_models_r3_safe_int_float_and_open_loop_huge_ts() -> None:
     ol = OpenLoop(event="测试超大时间戳", created_at=1e300)
     assert 0 < ol.created_at < 1e13
     assert int(ol.id.split("_")[1]) == int(ol.created_at * 1000)
+
+
+# ---------------------------------------------------------------------------
+# 8. M1 Iteration 4 收口回归测试
+# ---------------------------------------------------------------------------
+
+
+def test_privacy_r4_has_space_regression_and_nbsp() -> None:
+    cfg_card_only = dict(DEFAULT_PRIVACY_CONFIG, mask_phone=False, mask_bank_card=True)
+
+    # 1. 金额 / 时间 / 日期 / 小数前置文本后的真实 16 位卡号必须脱敏并无损还原
+    for text, expected in (
+        ("转账 100 6222 0212 3456 7894", "转账 100 [[PII_CARD_1]]"),
+        ("100 6222 0212 3456 7894", "100 [[PII_CARD_1]]"),
+        ("14:30 6222 0212 3456 7894", "14:30 [[PII_CARD_1]]"),
+        ("2026-12-26 6222 0212 3456 7894", "2026-12-26 [[PII_CARD_1]]"),
+        ("2026-12-2026 6222 0212 3456 7894", "2026-12-2026 [[PII_CARD_1]]"),
+        ("100.50 6222 0212 3456 7894", "100.50 [[PII_CARD_1]]"),
+        ("1.2345 6222 0212 3456 7894", "1.2345 [[PII_CARD_1]]"),
+        ("12:3456 6222 0212 3456 7894", "12:3456 [[PII_CARD_1]]"),
+        ("12 6222 0212 3456 7894", "12 [[PII_CARD_1]]"),
+    ):
+        red, vault, hits = redact_text(text, config=cfg_card_only)
+        assert hits == 1 and red == expected, f"{text!r} -> {red!r} (hits={hits})"
+        assert restore_text(red, vault) == text
+
+    # 2. >=4 位纯数字前导（非 :/./- 附着）仍阻止超长分组卡号截断
+    for long_seq in (
+        "12345 6222 0212 3456 7894",
+        "1234 6222 0212 3456 7894",
+        "１２３４ ６２２２ ０２１２ ３４５６ ７８９４",
+        "12345\u00a06222\u00a00212\u00a03456\u00a07894",
+        "6222\u00a00212\u00a03456\u00a07894\u00a012",
+    ):
+        red, vault, hits = redact_text(long_seq, config=cfg_card_only)
+        assert hits == 0 and red == long_seq and vault == {}, f"{long_seq!r} -> {red!r}"
+
+    # 3. NBSP \u00a0 分隔银行卡与手机号均需脱敏并无损保留 \u00a0
+    nbsp_card = "6222\u00a00212\u00a03456\u00a07894"
+    red_nc, vault_nc, hits_nc = redact_text(nbsp_card, config=cfg_card_only)
+    assert hits_nc == 1 and red_nc == "[[PII_CARD_1]]" and restore_text(red_nc, vault_nc) == nbsp_card
+
+    nbsp_amt_card = "转账\u00a0100\u00a06222\u00a00212\u00a03456\u00a07894"
+    red_nac, vault_nac, hits_nac = redact_text(nbsp_amt_card, config=cfg_card_only)
+    assert hits_nac == 1 and red_nac == "转账\u00a0100\u00a0[[PII_CARD_1]]"
+    assert restore_text(red_nac, vault_nac) == nbsp_amt_card
+
+    nbsp_phone = "电话138\u00a00013\u00a08000"
+    red_np, vault_np, hits_np = redact_text(nbsp_phone)
+    assert hits_np == 1 and red_np == "电话[[PII_PHONE_1]]" and restore_text(red_np, vault_np) == nbsp_phone
+
+    # 4. 超长前导数字串尾扫无 ReDoS 退化
+    huge_prefix = "1" * 100_000 + "a 6222 0212 3456 7894"
+    t0 = time.perf_counter()
+    red_hp, _, hits_hp = redact_text(huge_prefix, config=cfg_card_only)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert hits_hp == 1 and red_hp.endswith("[[PII_CARD_1]]")
+    assert elapsed_ms < 200.0, f"前导数字扫描耗时异常: {elapsed_ms:.2f}ms"
+
+
+def test_wx_parser_r4_top_level_meta_bom_and_bare_cr() -> None:
+    from twin.wx_parser import _clean_ref_snippet
+
+    # 1. 顶层 <!-- / <?pi / <!ENTITY 与 _clean_ref_snippet 对齐，含 DTD/ENTITY 时硬拦为 blocked_xml
+    for evil in (
+        '<!-- <![CDATA[ --><!DOCTYPE foo [<!ENTITY x "SECRET_LEAK">]><!-- ]]> -->',
+        '<!-- <![CDATA[ --><!DOCTYPE foo [<!ENTITY x "SECRET_LEAK">]><!-- ]]> --><msg>&x;</msg>',
+        '<?pi <![CDATA[ ?><!DOCTYPE foo [<!ENTITY x "SECRET_LEAK">]><msg/>',
+        '<!ENTITY % pe "x">',
+    ):
+        for mt in ("", "链接", "49"):
+            res = parse_rich_message(evil, mt)
+            assert res["kind"] == "blocked_xml", f"顶层未拦截: {evil!r} ({mt!r}) -> {res}"
+            assert res["xml_blocked"] is True
+            assert "SECRET_LEAK" not in res["summary"]
+
+    # 2. 显式文本消息、普通无恶意注释/PI、真实 CDATA 内 <!DOCTYPE html> 均不得误伤
+    assert parse_rich_message('<!-- <![CDATA[ --><!DOCTYPE x>', "文本")["kind"] == "text"
+    for harmless in ("<!-- 普通注释 -->", "<?pi 普通内容 ?>"):
+        for mt in ("", "链接"):
+            res = parse_rich_message(harmless, mt)
+            assert res["kind"] == "text" and res["xml_blocked"] is False and res["summary"] == harmless
+
+    cmt_valid_xml = "<!-- 正常注释 --><msg><appmsg><type>5</type><title>好文章</title></appmsg></msg>"
+    assert parse_rich_message(cmt_valid_xml, "链接")["kind"] == "link"
+    assert parse_rich_message(cmt_valid_xml, "链接")["title"] == "好文章"
+
+    real_cdata = "<msg><appmsg><type>5</type><title><![CDATA[学习 <!DOCTYPE html>]]></title></appmsg></msg>"
+    ok_cdata = parse_rich_message(real_cdata, "链接")
+    assert ok_cdata["kind"] == "link" and ok_cdata["xml_blocked"] is False
+    assert ok_cdata["title"] == "学习 <!DOCTYPE html>"
+
+    # 3. 前导空白后紧跟 BOM（如 '  \ufeff<msg>...'）正常剥离并解析
+    bom_xml = "  \ufeff<msg><appmsg><type>5</type><title>BOM标题</title></appmsg></msg>"
+    for mt in ("", "链接"):
+        res = parse_rich_message(bom_xml, mt)
+        assert res["kind"] == "link" and res["title"] == "BOM标题"
+    assert parse_rich_message("  \ufeff  ", "")["kind"] == "empty"
+    assert _clean_ref_snippet("  \ufeff<msg><appmsg><type>5</type><title>引用BOM</title></appmsg></msg>", "49") == "引用BOM"
+
+    # 4. _parse_plain_quote 兼容裸 \r（无 \n）及 \r\n 首行 >512 字符
+    bare_cr = "引用 A 的消息: " + ("你" * 520) + "\r裸CR回复正文"
+    res_cr = parse_rich_message(bare_cr, "文本")
+    assert res_cr["kind"] == "quote" and res_cr["ref_sender"] == "A" and res_cr["text"] == "裸CR回复正文"
+    crlf = "引用 B 的消息: " + ("她" * 520) + "\r\nCRLF回复正文"
+    res_crlf = parse_rich_message(crlf, "文本")
+    assert res_crlf["kind"] == "quote" and res_crlf["ref_sender"] == "B" and res_crlf["text"] == "CRLF回复正文"
+
+
+def test_media_adapters_r4_encodings_star_mask_and_raising_property(tmp_path: Path) -> None:
+    import urllib.parse
+
+    from twin.media_adapters import _sanitize_exc_message
+
+    key = "mygw-abc+def/ghi=1234567890abcdefghijWXYZ"
+    key_bs = r"mygw-abc\def+ghi=12345"
+    variants = [
+        urllib.parse.quote(key, safe="").lower(),
+        urllib.parse.quote_plus(key).lower(),
+        urllib.parse.quote(key, safe="/"),
+        urllib.parse.quote(key, safe="/").lower(),
+        "mygw-abc%2bdef%2fghi%3d1234567890abcdefghijWXYZ",
+        r"mygw-abc\u002bdef\u002fghi\u003d1234567890abcdefghijWXYZ",
+        r"mygw-abc\u002Bdef\u002Fghi\u003D1234567890abcdefghijWXYZ",
+        "mygw-abc+def%2fghi%3d1234567890abcdefghijWXYZ",
+        "mygw-abc********************WXYZ",
+        "mygw-abc+def/ghi=1234567890a...WXYZ",
+        key[:6] + ("a" * 60) + "****" + ("b" * 10) + key[-4:],
+    ]
+    for bad in variants:
+        out = _sanitize_exc_message(RuntimeError(f"gateway error: {bad}"), key)
+        assert out == "gateway error: ***", f"未脱敏: {bad!r} -> {out!r}"
+
+    bs_out = _sanitize_exc_message(RuntimeError(r"err mygw-abc\\def+ghi=12345"), key_bs)
+    assert bs_out == "err ***"
+
+    # OpenAI 星号掩码 401 回显
+    oai_key = "sk-proj-AbCdEf12345678906789"
+    oai_err = "Error code: 401 - Incorrect API key provided: sk-proj-********************************6789."
+    assert oai_key not in _sanitize_exc_message(RuntimeError(oai_err), oai_key)
+    assert "sk-proj-***" not in _sanitize_exc_message(RuntimeError(oai_err), oai_key)
+
+    # 超长 * 串无尾缀防 ReDoS
+    t0 = time.perf_counter()
+    dos_msg = key[:6] + ("*" * 5000) + "Z"
+    assert _sanitize_exc_message(RuntimeError(dos_msg), key) == dos_msg
+    assert (time.perf_counter() - t0) * 1000 < 100.0
+
+    # 超 512 字符长 Key 走回退分支同样脱敏小写 URL 编码
+    long_key = "gw-" + ("a+b/c=" * 90)
+    assert len(long_key) > 512
+    long_low = urllib.parse.quote(long_key, safe="").lower()
+    assert _sanitize_exc_message(RuntimeError(f"err {long_low}"), long_key) == "err ***"
+
+    # client.api_key 为抛错 @property 时不得泄漏原始 __context__ 与未脱敏 self.api_key
+    class _RaisingKeyClient:
+        @property
+        def api_key(self) -> str:
+            raise RuntimeError(f"property boom {key}")
+
+        @property
+        def audio(self) -> Any:
+            return types.SimpleNamespace(
+                transcriptions=types.SimpleNamespace(
+                    create=lambda **kw: (_ for _ in ()).throw(RuntimeError(f"asr fail {key}"))
+                )
+            )
+
+        @property
+        def chat(self) -> Any:
+            return types.SimpleNamespace(
+                completions=types.SimpleNamespace(
+                    create=lambda **kw: (_ for _ in ()).throw(RuntimeError(f"vlm fail {key}"))
+                )
+            )
+
+    wav = tmp_path / "r4.wav"
+    wav.write_bytes(b"RIFFdemo")
+    png = tmp_path / "r4.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+
+    with pytest.raises(RuntimeError) as exc_asr:
+        OpenAIWhisperTranscriber(api_key=key, client=_RaisingKeyClient()).transcribe(wav)
+    assert key not in str(exc_asr.value) and "***" in str(exc_asr.value)
+    assert exc_asr.value.__cause__ is None and exc_asr.value.__context__ is None
+
+    with pytest.raises(RuntimeError) as exc_vlm:
+        OpenAIVisionDescriber(api_key=key, client=_RaisingKeyClient()).describe(png)
+    assert key not in str(exc_vlm.value) and "***" in str(exc_vlm.value)
+    assert exc_vlm.value.__cause__ is None and exc_vlm.value.__context__ is None
+
+
+def test_models_r4_open_loop_upper_bounds() -> None:
+    ol_huge = OpenLoop(event="x", created_at=1e300, updated_at=1e300, done_at=1e300, status="done")
+    assert 0 < ol_huge.created_at < 1e13
+    assert ol_huge.updated_at == ol_huge.created_at
+    assert 0 < ol_huge.updated_at < 1e13
+    assert ol_huge.done_at == 0.0
+
+    ol_edge = OpenLoop(event="x", created_at=1700000000.0, updated_at=1e13, done_at=1e13, status="done")
+    assert ol_edge.created_at == 1700000000.0
+    assert ol_edge.updated_at == 1700000000.0
+    assert ol_edge.done_at == 0.0
+
+    ol_valid = OpenLoop(event="x", created_at=1700000000.0, updated_at=1700000050.0, done_at=1700000100.0, status="done")
+    assert ol_valid.updated_at == 1700000050.0 and ol_valid.done_at == 1700000100.0
+
+    ol_open = OpenLoop(event="x", created_at=1700000000.0, done_at=1700000100.0, status="open")
+    assert ol_open.done is False and ol_open.done_at == 0.0
+

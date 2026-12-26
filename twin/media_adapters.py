@@ -30,8 +30,58 @@ _BUNDLED_SILKDEC = (
 )
 
 
+_MASK_MARKER_RE = re.compile(r"\.\.\.|…|\*{3,}")
+
+
+def _safe_client_api_key(client: Any) -> str:
+    """安全读取客户端实例的 api_key 属性，防止抛错 @property 在 except 块内泄漏原始 __context__。"""
+    if client is None:
+        return ""
+    try:
+        val = getattr(client, "api_key", "")
+    except Exception:  # noqa: BLE001 - 防御自定义 client 的 api_key @property 抛错掩盖脱敏结果
+        return ""
+    return val if isinstance(val, str) else ""
+
+
+def _build_key_variant_pattern(key: str) -> re.Pattern[str]:
+    """构造无量词线性正则，匹配原串、大小写 URL 编码、safe="/" 部分编码、JSON 转义及混合形态。"""
+    parts: list[str] = []
+    for ch in key:
+        alts: list[str] = []
+        if ch == "\\":
+            alts.append(r"\\\\")
+        elif ch == "/":
+            alts.append(r"\\/")
+        elif ch == " ":
+            alts.append(r"\+")
+        alts.append(re.escape(ch))
+        quoted = urllib.parse.quote(ch, safe="")
+        if quoted != ch:
+            alts.append(re.escape(quoted))
+        if ord(ch) < 0x80 and (ch in "+/=\\" or quoted != ch):
+            alts.append(re.escape(f"\\u{ord(ch):04x}"))
+        parts.append(alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")")
+    return re.compile("".join(parts), re.IGNORECASE)
+
+
+def _redact_truncated_key(msg: str, key: str) -> str:
+    """脱敏前后截断与星号掩码回显（边界受限、无嵌套量词防 ReDoS，两侧各最多 64 字符）。"""
+    trunc_pat = re.compile(re.escape(key[:6]) + r"([^\s\"']{0,200}?)" + re.escape(key[-4:]))
+
+    def _replace(m: re.Match[str]) -> str:
+        mid = m.group(1)
+        mid_len = len(mid)
+        for mk in _MASK_MARKER_RE.finditer(mid):
+            if mk.start() <= 64 and (mid_len - mk.end()) <= 64:
+                return "***"
+        return m.group(0)
+
+    return trunc_pat.sub(_replace, msg)
+
+
 def _sanitize_exc_message(exc: Exception, *api_keys: Any) -> str:
-    """脱敏异常文本中的 API Key（原串、URL/JSON 转义、前后截断片段及通用密钥模式）。"""
+    """脱敏异常文本中的 API Key（原串、URL/JSON 转义、前后截断/星号掩码片段及通用密钥模式）。"""
     msg = str(exc)
     keys: list[str] = []
     for raw_key in api_keys:
@@ -42,18 +92,24 @@ def _sanitize_exc_message(exc: Exception, *api_keys: Any) -> str:
     keys.sort(key=len, reverse=True)
     for key in keys:
         if len(key) >= 10:
-            trunc_pat = re.compile(
-                re.escape(key[:6]) + r"[^\s\"']{0,20}(?:\.\.\.|…)[^\s\"']{0,20}" + re.escape(key[-4:])
+            msg = _redact_truncated_key(msg, key)
+        if len(key) <= 512:
+            msg = _build_key_variant_pattern(key).sub("***", msg)
+        else:
+            variants = dict.fromkeys(
+                (
+                    key,
+                    urllib.parse.quote(key, safe=""),
+                    urllib.parse.quote_plus(key),
+                    urllib.parse.quote(key, safe="/"),
+                    key.replace("/", r"\/"),
+                    key.replace("\\", r"\\"),
+                    key.replace("+", r"\u002b").replace("/", r"\u002f").replace("=", r"\u003d"),
+                )
             )
-            msg = trunc_pat.sub("***", msg)
-        for variant in (
-            key,
-            urllib.parse.quote(key, safe=""),
-            urllib.parse.quote_plus(key),
-            key.replace("/", r"\/"),
-        ):
-            if variant and variant in msg:
-                msg = msg.replace(variant, "***")
+            for variant in variants:
+                if variant:
+                    msg = re.sub(re.escape(variant), "***", msg, flags=re.IGNORECASE)
     redacted, _, _ = redact_text(
         msg,
         {
@@ -214,9 +270,9 @@ class OpenAIWhisperTranscriber:
             if raw_msg == "未配置 ASR api_key":
                 missing_key_msg = raw_msg
             else:
-                err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+                err_msg = _sanitize_exc_message(exc, self.api_key, _safe_client_api_key(self._client))
         except Exception as exc:  # noqa: BLE001 - 外部 OpenAI 兼容网关边界，脱敏回显密钥后在 except 外重抛以切断 __context__
-            err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+            err_msg = _sanitize_exc_message(exc, self.api_key, _safe_client_api_key(self._client))
         if missing_key_msg is not None:
             raise ValueError(missing_key_msg)
         if err_msg is not None:
@@ -304,9 +360,9 @@ class OpenAIVisionDescriber:
             if raw_msg == "未配置 VLM api_key":
                 missing_key_msg = raw_msg
             else:
-                err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+                err_msg = _sanitize_exc_message(exc, self.api_key, _safe_client_api_key(self._client))
         except Exception as exc:  # noqa: BLE001 - 外部 OpenAI 兼容网关边界，脱敏回显密钥后在 except 外重抛以切断 __context__
-            err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+            err_msg = _sanitize_exc_message(exc, self.api_key, _safe_client_api_key(self._client))
         if missing_key_msg is not None:
             raise ValueError(missing_key_msg)
         if err_msg is not None:

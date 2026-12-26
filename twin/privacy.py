@@ -47,6 +47,7 @@ _FULLWIDTH_TRANS = str.maketrans(
         0xFF38: ord("X"),
         0xFF58: ord("x"),
         0x3000: ord(" "),
+        0x00A0: ord(" "),
     }
 )
 
@@ -282,9 +283,6 @@ def _iter_transform(
 
         if isinstance(node, tuple):
             key = (id(node), skipped)
-            if key in memo:
-                target[target_key] = memo[key]
-                continue
             if key in tuple_slots:
                 target[target_key] = _PendingTupleRef(key)
                 tuple_targets[key].append((target, target_key, owner_key))
@@ -348,6 +346,20 @@ def _collect_reserved_markers(root: Any) -> set[str]:
 
 def _clone_obj(obj: Any) -> Any:
     return _iter_transform(obj, None)
+
+
+def _has_space_card_prefix(before: str) -> bool:
+    """判断归一化前置文本是否以疑似超长分组卡号开头（非 :/./- 附着的 >=4 位 ASCII 数字 + 空格）。"""
+    if len(before) < 5 or before[-1] != " ":
+        return False
+    i = len(before) - 2
+    digit_count = 0
+    while i >= 0 and before[i].isascii() and before[i].isdigit():
+        digit_count += 1
+        i -= 1
+    if digit_count < 4:
+        return False
+    return i < 0 or before[i] not in ":.-"
 
 
 class _RedactionContext:
@@ -414,16 +426,36 @@ class _RedactionContext:
                 ):
                     return orig
                 if has_space and (
-                    (len(before) >= 2 and before[-1] == " " and before[-2].isascii() and before[-2].isdigit())
+                    _has_space_card_prefix(before)
                     or (len(after) >= 2 and after[0] == " " and after[1].isascii() and after[1].isdigit())
                 ):
                     return orig
 
                 digits = cand.replace(" ", "").replace("-", "")
-                # 跳过带国码的 13 位 861... 与 15 位 00861... 大陆手机号，使其独立受 mask_phone 开关控制
-                if (len(digits) == 13 and digits.startswith("861") and digits[3] in "3456789") or (
-                    len(digits) == 15 and digits.startswith("00861") and digits[5] in "3456789"
+
+                def _is_cn_prefixed_phone(num: str) -> bool:
+                    return (len(num) == 13 and num.startswith("861") and num[3] in "3456789") or (
+                        len(num) == 15 and num.startswith("00861") and num[5] in "3456789"
+                    )
+
+                # 若 :/./- 附着的 4 位数字（如 2026-12-2026 / 1.2345 / 12:3456）被吞入 >19 位纯空格分组匹配，
+                # 剥离首段 4 位前缀后仍校验尾部边界与 Luhn，防止真实 16 位卡号漏脱敏
+                if (
+                    has_space
+                    and not has_hyphen
+                    and len(digits) > 19
+                    and before
+                    and before[-1] in ":.-"
+                    and len(cand) > 5
+                    and cand[4] == " "
+                    and not (len(after) >= 2 and after[0] == " " and after[1].isascii() and after[1].isdigit())
                 ):
+                    rest_digits = cand[5:].replace(" ", "")
+                    if not _is_cn_prefixed_phone(rest_digits) and _is_valid_luhn(rest_digits):
+                        return orig[:5] + self.register("CARD", orig[5:])
+
+                # 跳过带国码的 13 位 861... 与 15 位 00861... 大陆手机号，使其独立受 mask_phone 开关控制
+                if _is_cn_prefixed_phone(digits):
                     return orig
                 return self.register("CARD", orig) if _is_valid_luhn(digits) else orig
 

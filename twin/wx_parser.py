@@ -37,7 +37,7 @@ _KNOWN_WX_ROOT_TAGS: frozenset[str] = frozenset(
 _DANGEROUS_XML_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 # 锚定起始标签探测（支持可选命名空间前缀与 DOCTYPE 声明，拒绝正文中间模糊子串命中）
 _XML_ROOT_START_RE = re.compile(
-    r"^(?:<\?xml\b|<!DOCTYPE\b|<!\[CDATA\[|<(?:[A-Za-z0-9_.-]+:)?(?:msg|sysmsg|appmsg|voipmsg|location|emoji|img|videomsg|voicemsg|revokemsg)(?=[\s>/]))",
+    r"^(?:<\?xml\b|<!DOCTYPE\b|<!ENTITY\b|<!\[CDATA\[|<(?:[A-Za-z0-9_.-]+:)?(?:msg|sysmsg|appmsg|voipmsg|location|emoji|img|videomsg|voicemsg|revokemsg)(?=[\s>/]))",
     re.IGNORECASE,
 )
 # 分隔线引用：无重叠字符类避免回溯，允许空回复
@@ -103,6 +103,15 @@ def _local_tag(tag: str) -> str:
 
 class _BlockedXmlError(Exception):
     """XML 含被安全策略硬拒绝的 DTD、实体或外部引用声明。"""
+
+
+def _lstrip_ws_and_bom(text: str) -> str:
+    """线性剥离首部任意交替的空白字符与 UTF-8 BOM（保留尾部换行）。"""
+    idx = 0
+    n = len(text)
+    while idx < n and (text[idx] == "\ufeff" or text[idx].isspace()):
+        idx += 1
+    return text[idx:] if idx else text
 
 
 def _is_xml_candidate(text: str) -> bool:
@@ -193,10 +202,20 @@ def _parse_plain_quote(text: str) -> tuple[str, str, str] | None:
     """线性时间解析「引用 XXX 的消息: ...」纯文本引用，彻底规避正则回溯 ReDoS。"""
     if not text.startswith("引用"):
         return None
-    # 先按首个换行分离首行与后续回复，避免首行超过 512 字符时静默丢弃真实回复
+    # 先按首个换行（兼容 \r\n、\n 与裸 \r）分离首行与后续回复，避免首行超过 512 字符时丢弃真实回复
     nl_idx = text.find("\n")
-    raw_first = text[:nl_idx] if nl_idx != -1 else text
-    first_line = raw_first[:_PLAIN_QUOTE_PROBE_LIMIT].rstrip("\r")
+    cr_idx = text.find("\r")
+    if cr_idx != -1 and (nl_idx == -1 or cr_idx < nl_idx):
+        sep_idx = cr_idx
+        reply_start = cr_idx + 2 if (cr_idx + 1 < len(text) and text[cr_idx + 1] == "\n") else cr_idx + 1
+    elif nl_idx != -1:
+        sep_idx = nl_idx
+        reply_start = nl_idx + 1
+    else:
+        sep_idx = -1
+        reply_start = len(text)
+    raw_first = text[:sep_idx] if sep_idx != -1 else text
+    first_line = raw_first[:_PLAIN_QUOTE_PROBE_LIMIT]
     marker_idx = first_line.find("的消息")
     if marker_idx == -1:
         return None
@@ -206,10 +225,10 @@ def _parse_plain_quote(text: str) -> tuple[str, str, str] | None:
     after = first_line[marker_idx + 3 :].lstrip(" \t")
     if not after or after[0] not in (":", "："):
         return None
-    quoted_raw = after[1:].strip(" \t\r")
+    quoted_raw = after[1:].strip(" \t")
     if not quoted_raw:
         return None
-    reply_raw = text[nl_idx + 1 :].strip() if nl_idx != -1 else ""
+    reply_raw = text[reply_start:].strip() if sep_idx != -1 else ""
     return _short(sender_raw, 20), _short(quoted_raw, 40), reply_raw
 
 
@@ -280,7 +299,7 @@ def is_revoked_message(content: Any, msg_type: Any = "") -> bool:
 
 def _clean_ref_snippet(raw_ref: str, ref_type: str = "") -> str:
     """清洗引用消息的原文（优先按 ref_type 分派，防止标题含 <img> 等标签被误判）。"""
-    s = _strip_optional_sender_prefix(_coerce_str(raw_ref).lstrip("\ufeff").strip())
+    s = _strip_optional_sender_prefix(_lstrip_ws_and_bom(_coerce_str(raw_ref)).strip())
     if not s:
         return "[非文本消息]"
 
@@ -381,8 +400,9 @@ def _xml_invalid_fallback(candidate: str, mt: str, fallback_label: str) -> dict[
 
 def parse_rich_message(content: Any, msg_type: Any = "") -> dict[str, Any]:
     """解析微信消息文本或 XML 为结构化摘要字典。"""
-    raw_full = _coerce_str(content).lstrip("\ufeff")
-    raw_stripped = raw_full.strip()
+    # 兼容前导空白后紧跟 BOM（如 '  \ufeff<msg>...'），同时保留尾部换行以兼容空回复分隔线引用
+    leading_trimmed = _lstrip_ws_and_bom(_coerce_str(content))
+    raw_stripped = leading_trimmed.strip()
     mt = _coerce_str(msg_type).strip()
     mt_low = mt.lower()
     is_explicit_text = mt_low in ("文本", "text")
@@ -392,13 +412,12 @@ def parse_rich_message(content: Any, msg_type: Any = "") -> dict[str, Any]:
         summary = f"[{mt}]" if mt and not is_explicit_text else ""
         return _base_result("empty", summary, msg_type=mt)
 
-    # 保留尾部换行以兼容空回复分隔线引用
-    leading_trimmed = raw_full.lstrip()
     candidate = _strip_optional_sender_prefix(leading_trimmed, allow_xml_strip=not is_explicit_text)
     candidate_stripped = candidate.strip()
 
-    # 显式文本消息绝不走 XML 富媒体启发式或标签吞没兜底
-    if is_explicit_text or not _is_xml_candidate(candidate_stripped):
+    # 显式文本消息绝不走 XML 富媒体启发式或标签吞没兜底；注释/PI/声明开头与 _clean_ref_snippet 对齐走 expat 校验
+    starts_xml_meta = candidate_stripped.startswith(("<!--", "<?", "<!"))
+    if is_explicit_text or (not _is_xml_candidate(candidate_stripped) and not starts_xml_meta):
         return _parse_plain_text(candidate, candidate_stripped, mt)
 
     # XML 安全校验与解析
@@ -407,8 +426,8 @@ def parse_rich_message(content: Any, msg_type: Any = "") -> dict[str, Any]:
         return _base_result(status, f"[{fallback_label}]", msg_type=mt)
 
     if root is None or _local_tag(root.tag) not in _KNOWN_WX_ROOT_TAGS:
-        # msg_type 为空时，仅整体为合法微信 schema XML 才按富媒体处理，其余完整保留原文
-        if not mt:
+        # msg_type 为空或仅以普通无恶意注释/PI/声明开头的文本，完整保留原文
+        if not mt or (not _is_xml_candidate(candidate_stripped) and starts_xml_meta):
             return _parse_plain_text(candidate, candidate_stripped, mt)
         return _xml_invalid_fallback(candidate_stripped, mt, fallback_label)
 
