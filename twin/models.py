@@ -56,13 +56,13 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return num if math.isfinite(num) else default
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
-    """安全转为整数；bool/None/浮点字符串/NaN/Inf 均回退至 default。"""
+    """安全转为整数；bool/None/浮点字符串/NaN/Inf 均回退至 default；保留 >2^53 整数精度。"""
     if isinstance(value, bool) or value is None:
         return default
     try:
@@ -71,6 +71,8 @@ def _safe_int(value: Any, default: int = 0) -> int:
             if not s:
                 return default
             return int(s)
+        if isinstance(value, int):
+            return value
         num = float(value)
         if not math.isfinite(num):
             return default
@@ -278,7 +280,7 @@ class OpenLoop:
         self.done_reason = ("" if self.done_reason is None else str(self.done_reason)).strip()
         now = time.time()
         created = _safe_float(self.created_at, 0.0)
-        self.created_at = created if created > 0 else now
+        self.created_at = created if 0 < created < 1e13 else now
         updated = _safe_float(self.updated_at, 0.0)
         self.updated_at = updated if updated > 0 else self.created_at
         self.done_at = max(0.0, _safe_float(self.done_at, 0.0))

@@ -28,12 +28,22 @@ CLIPBOARD_RETRY_DELAY_S = 0.05
 
 # Win32 标准剪贴板格式常量（跨平台可用，避免强依赖 win32con）
 CF_TEXT = 1
+CF_BITMAP = 2
+CF_METAFILEPICT = 3
+CF_OEMTEXT = 7
 CF_DIB = 8
+CF_PALETTE = 9
 CF_UNICODETEXT = 13
+CF_ENHMETAFILE = 14
 CF_HDROP = 15
+CF_LOCALE = 16
 CF_DIBV5 = 17
 _SAFE_STANDARD_FORMATS: frozenset[int] = frozenset(
     {CF_TEXT, CF_DIB, CF_UNICODETEXT, CF_HDROP, CF_DIBV5}
+)
+# Windows 系统自动合成或可安全忽略的伴生格式：跳过备份但不得阻塞正常恢复
+_AUTO_SYNTH_FORMATS: frozenset[int] = frozenset(
+    {CF_BITMAP, CF_METAFILEPICT, CF_OEMTEXT, CF_PALETTE, CF_ENHMETAFILE, CF_LOCALE}
 )
 _SAFE_REGISTERED_FORMAT_NAMES: tuple[str, ...] = ("HTML Format", "Rich Text Format")
 
@@ -128,10 +138,12 @@ class _ClipboardSnapshot:
 
     安全策略：
     - 仅备份 ``CF_UNICODETEXT``/``CF_TEXT``/``CF_DIB``/``CF_DIBV5``/``CF_HDROP`` 及
-      ``HTML Format``/``Rich Text Format``，跳过句柄与延时渲染易失效格式。
-    - 限制快照总内存 <= 16MB，超限跳过对应格式并记录告警；若存在未备份格式则避免盲目清空。
-    - 记录 ``GetClipboardSequenceNumber()``：序号未变化直接跳过 ``EmptyClipboard()``；
-      序号变化且不匹配本次发送内容（含搜索联系人名/正文/图片）时拒绝覆写。
+      ``HTML Format``/``Rich Text Format``，忽略 Windows 自动合成的伴生格式
+      （如 ``CF_LOCALE``/``CF_OEMTEXT``/``CF_BITMAP``）以免误阻断恢复。
+    - 限制快照总内存 <= 16MB，超限跳过对应核心格式并置 ``_truncated_by_size``。
+    - 恢复顺序：序号未变直接跳过 ``EmptyClipboard()``；否则必须先通过
+      ``_matches_expected_write()``（含序号缺失/异常时也绝不盲清！），确认未被
+      用户新内容覆盖且未因超限丢核心数据时才执行恢复。
     """
 
     def __init__(
@@ -148,6 +160,7 @@ class _ClipboardSnapshot:
         self._saved = False
         self._seq_num: int | None = None
         self._skipped_any = False
+        self._truncated_by_size = False
         self._entries: list[tuple[int, Any]] = []
         self._text_backup: str | None = None
 
@@ -177,6 +190,7 @@ class _ClipboardSnapshot:
         self._saved = False
         self._seq_num = None
         self._skipped_any = False
+        self._truncated_by_size = False
         self._entries = []
         self._text_backup = None
 
@@ -194,8 +208,11 @@ class _ClipboardSnapshot:
                     is_std = fmt in _SAFE_STANDARD_FORMATS
                     is_reg = fmt in reg_map
                     if not (is_std or is_reg):
-                        self._skipped_any = True
-                        log.debug("跳过非白名单/易失效剪贴板格式: %s", fmt)
+                        if fmt in _AUTO_SYNTH_FORMATS:
+                            log.debug("跳过 Windows 系统合成/伴生剪贴板格式: %s", fmt)
+                        else:
+                            self._skipped_any = True
+                            log.debug("跳过非白名单/易失效剪贴板格式: %s", fmt)
                         fmt = cb.EnumClipboardFormats(fmt)
                         continue
                     try:
@@ -218,7 +235,7 @@ class _ClipboardSnapshot:
 
                     size = _estimate_clip_size(payload)
                     if total_bytes + size > self.max_bytes:
-                        self._skipped_any = True
+                        self._truncated_by_size = True
                         log.warning(
                             "剪贴板快照超过上限 (%d B)，跳过格式 %s（当前格式大小 %d B）",
                             self.max_bytes,
@@ -260,10 +277,10 @@ class _ClipboardSnapshot:
         expected_written_texts: tuple[str, ...] | list[str],
     ) -> list[str]:
         out: list[str] = []
-        if expected_written_text is not None:
+        if expected_written_text:
             out.append(expected_written_text)
         for item in expected_written_texts:
-            if item is not None and item not in out:
+            if item and item not in out:
                 out.append(item)
         return out
 
@@ -316,20 +333,18 @@ class _ClipboardSnapshot:
                 if self._seq_num is not None and cur_seq is not None and cur_seq == self._seq_num:
                     log.debug("剪贴板序号未变化（%s），跳过 EmptyClipboard 恢复", cur_seq)
                     return False
-                if self._skipped_any:
-                    log.warning("剪贴板快照存在未备份/超限格式，已放弃清空与部分恢复以免丢失用户数据")
-                    return False
-                if (
-                    self._seq_num is not None
-                    and cur_seq is not None
-                    and cur_seq != self._seq_num
-                    and not self._matches_expected_write(cb, expected_texts, expected_written_files)
-                ):
+                if not self._matches_expected_write(cb, expected_texts, expected_written_files):
                     log.info(
-                        "剪贴板序号已变化（%s -> %s）且不匹配本次发送内容，放弃恢复以免覆写用户新复制内容",
+                        "剪贴板内容不匹配本次发送内容（seq %s -> %s），放弃恢复以免覆写用户新复制内容",
                         self._seq_num,
                         cur_seq,
                     )
+                    return False
+                if self._truncated_by_size:
+                    log.warning("剪贴板快照存在超限未备份的核心格式，已放弃清空与部分恢复以免丢失用户数据")
+                    return False
+                if (self._seq_num is None or cur_seq is None) and self._skipped_any:
+                    log.warning("剪贴板序号不可用且存在未备份的非合成格式，已放弃清空与部分恢复以免丢失用户数据")
                     return False
                 cb.EmptyClipboard()
                 for fmt, payload in self._entries:
@@ -369,6 +384,9 @@ class _ClipboardSnapshot:
                 if norm_cur not in norm_expected:
                     log.info("纯文本剪贴板已被外部修改，放弃恢复以免覆写用户新复制内容")
                     return False
+            elif expected_written_text is not None or expected_written_texts or expected_written_files is not None:
+                log.debug("预期写入内容均为空，放弃 pyperclip 覆写以免误伤用户剪贴板")
+                return False
             try:
                 pp.copy(self._text_backup)
                 return True

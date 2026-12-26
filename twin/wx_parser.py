@@ -4,13 +4,14 @@
 - 撤回消息 ``<revokemsg>`` 与系统撤回提示识别（与 ``parse_rich_message`` 严格一致）；
 - 引用回复 ``<refermsg>``（及无 ReDoS 风险的常见纯文本引用格式）；
 - 链接 / 文件 / 合并转发 / 小程序 / 位置 / 音视频通话 / 转账红包摘要提取；
-- 安全防线：最大 64KB UTF-8 XML 上限、孤立代理项安全降级、剥离 CDATA 后拦截 ``<!DOCTYPE`` / ``<!ENTITY``。
+- 安全防线：最大 64KB UTF-8 XML 上限、孤立代理项安全降级、``expat`` 硬拒 DTD/实体声明。
 """
 from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
+from xml.parsers import expat
 
 # XML 安全解析上限（64KB UTF-8 字节）
 MAX_XML_BYTES = 64 * 1024
@@ -100,27 +101,8 @@ def _local_tag(tag: str) -> str:
     return t.lower()
 
 
-def _strip_cdata_sections(raw: str) -> str:
-    """线性剥离合法 ``<![CDATA[...]]>`` 段，避免误拦 CDATA 内的字面量文本。
-
-    未闭合的 ``<![CDATA[`` 原样保留，防止攻击者借此绕过真实 DTD/ENTITY 检查。
-    """
-    if "<![CDATA[" not in raw:
-        return raw
-    parts: list[str] = []
-    pos = 0
-    while True:
-        start = raw.find("<![CDATA[", pos)
-        if start == -1:
-            parts.append(raw[pos:])
-            break
-        end = raw.find("]]>", start + 9)
-        if end == -1:
-            parts.append(raw[pos:])
-            break
-        parts.append(raw[pos:start])
-        pos = end + 3
-    return "".join(parts)
+class _BlockedXmlError(Exception):
+    """XML 含被安全策略硬拒绝的 DTD、实体或外部引用声明。"""
 
 
 def _is_xml_candidate(text: str) -> bool:
@@ -139,18 +121,45 @@ def _strip_optional_sender_prefix(text: str, *, allow_xml_strip: bool = True) ->
 
 
 def _safe_parse_xml(raw: str) -> tuple[ET.Element | None, str]:
-    """安全解析 XML 片段；超 64KB、含孤立代理项或 CDATA 外含 DOCTYPE/ENTITY 时直接拒绝。"""
+    """使用 expat 安全解析 XML 片段；超 64KB 拒为 oversized，任何 DTD/ENTITY 声明硬拒为 blocked_xml。"""
     try:
-        encoded_len = len(raw.encode("utf-8"))
+        encoded = raw.encode("utf-8")
     except UnicodeEncodeError:
         return None, "invalid_xml"
-    if encoded_len > MAX_XML_BYTES:
+    if len(encoded) > MAX_XML_BYTES:
         return None, "oversized"
-    if _DANGEROUS_XML_RE.search(_strip_cdata_sections(raw)):
-        return None, "blocked_xml"
+
+    builder = ET.TreeBuilder()
+    parser = expat.ParserCreate("UTF-8")
+    parser.buffer_text = True
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def _block(*_args: Any, **_kwargs: Any) -> Any:
+        raise _BlockedXmlError("检测到被禁止的 DTD/实体声明")
+
+    parser.StartDoctypeDeclHandler = _block
+    parser.EntityDeclHandler = _block
+    parser.UnparsedEntityDeclHandler = _block
+    parser.NotationDeclHandler = _block
+    parser.ElementDeclHandler = _block
+    parser.AttlistDeclHandler = _block
+    parser.ExternalEntityRefHandler = _block
+    parser.StartElementHandler = builder.start
+    parser.EndElementHandler = builder.end
+    parser.CharacterDataHandler = builder.data
+
     try:
-        root = ET.fromstring(raw)
-    except (ET.ParseError, UnicodeEncodeError):
+        parser.Parse(encoded, True)
+        root = builder.close()
+    except _BlockedXmlError:
+        return None, "blocked_xml"
+    except (expat.ExpatError, ET.ParseError, AssertionError, UnicodeEncodeError):
+        # expat 已将输入判定为畸形 XML，若包含 DTD/ENTITY 声明则升级为 blocked_xml
+        # （合法 CDATA 内的 <!DOCTYPE html> 会在 try 中成功返回 ok，不会落入此处）
+        if _DANGEROUS_XML_RE.search(raw):
+            return None, "blocked_xml"
+        return None, "invalid_xml"
+    if root is None:
         return None, "invalid_xml"
     return root, "ok"
 
@@ -184,9 +193,10 @@ def _parse_plain_quote(text: str) -> tuple[str, str, str] | None:
     """线性时间解析「引用 XXX 的消息: ...」纯文本引用，彻底规避正则回溯 ReDoS。"""
     if not text.startswith("引用"):
         return None
-    head = text[:_PLAIN_QUOTE_PROBE_LIMIT]
-    nl_idx = head.find("\n")
-    first_line = (head[:nl_idx] if nl_idx != -1 else head).rstrip("\r")
+    # 先按首个换行分离首行与后续回复，避免首行超过 512 字符时静默丢弃真实回复
+    nl_idx = text.find("\n")
+    raw_first = text[:nl_idx] if nl_idx != -1 else text
+    first_line = raw_first[:_PLAIN_QUOTE_PROBE_LIMIT].rstrip("\r")
     marker_idx = first_line.find("的消息")
     if marker_idx == -1:
         return None
@@ -295,11 +305,11 @@ def _clean_ref_snippet(raw_ref: str, ref_type: str = "") -> str:
                     return f"[位置] {desc}" if desc else "[位置]"
         return "[位置]"
     if rt == "49":
-        if _is_xml_candidate(s):
+        if _is_xml_candidate(s) or s.startswith(("<!--", "<?", "<!")):
             root, status = _safe_parse_xml(s)
             if status in ("oversized", "blocked_xml"):
                 return "[富媒体]"
-            if status == "ok" and root is not None:
+            if status == "ok" and root is not None and _local_tag(root.tag) in _KNOWN_WX_ROOT_TAGS:
                 found_appmsg = _find_descendant(root, "appmsg")
                 appmsg = found_appmsg if found_appmsg is not None else root
                 app_type = _find_text(appmsg, "type", deep=False)
@@ -315,10 +325,12 @@ def _clean_ref_snippet(raw_ref: str, ref_type: str = "") -> str:
                 if app_type in _APPMSG_TYPE_LABELS:
                     return f"[{_APPMSG_TYPE_LABELS[app_type]}]"
                 return "[链接]"
+        if _DANGEROUS_XML_RE.search(s):
+            return "[富媒体]"
         return _short(s, 40)
 
-    # 未提供或未知 ref_type 时，仅对完整合法的微信 XML 按结构摘要
-    if _is_xml_candidate(s):
+    # 未提供或未知 ref_type 时，仅对完整合法的微信 XML 按结构摘要（注释/PI/声明开头亦走 expat 拦截）
+    if _is_xml_candidate(s) or s.startswith(("<!--", "<?", "<!")):
         root, status = _safe_parse_xml(s)
         if status in ("oversized", "blocked_xml"):
             return "[富媒体]"
@@ -347,7 +359,7 @@ def _clean_ref_snippet(raw_ref: str, ref_type: str = "") -> str:
             if _find_descendant(root, "emoji") is not None:
                 return "[动画表情]"
             return "[富媒体]"
-    if _DANGEROUS_XML_RE.search(_strip_cdata_sections(s)):
+    if _DANGEROUS_XML_RE.search(s):
         return "[富媒体]"
     return _short(s, 40)
 

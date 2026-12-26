@@ -46,6 +46,7 @@ _FULLWIDTH_TRANS = str.maketrans(
         0xFF0D: ord("-"),
         0xFF38: ord("X"),
         0xFF58: ord("x"),
+        0x3000: ord(" "),
     }
 )
 
@@ -215,6 +216,15 @@ def _replace_with_norm(
     return "".join(parts)
 
 
+class _PendingTupleRef:
+    """内部哨兵：标记尚未完成拓扑构建的目标 tuple 键，避免内层提前固化为 None。"""
+
+    __slots__ = ("key",)
+
+    def __init__(self, key: tuple[int, bool]) -> None:
+        self.key = key
+
+
 def _iter_transform(
     root: Any,
     transform_str: Callable[[str], str] | None,
@@ -223,34 +233,29 @@ def _iter_transform(
 ) -> Any:
     """使用显式栈与 memo 实现无递归、抗循环引用的深拷贝/脱敏/还原遍历。
 
-    ``skip_keys`` 按键名**区分大小写**精确匹配；命中键的子树跳过 ``transform_str`` 但仍安全克隆。
+    - 支持任意 ``Mapping``（含 ``dict`` 与 ``MappingProxyType``，输出统一为可变 ``dict``）。
+    - 对 ``tuple`` 采用 ``_PendingTupleRef`` + 拓扑收敛构建（Kahn 队列），彻底消除
+      循环嵌套 ``tuple`` 因提前 finalize 导致的静默 ``None`` 损坏。
+    - ``skip_keys`` 按键名**区分大小写**精确匹配；命中键的子树跳过 ``transform_str`` 但仍安全克隆。
     """
     memo: dict[tuple[int, bool], Any] = {}
-    pending_tuples: dict[tuple[int, bool], list[tuple[list[Any] | dict[Any, Any], Any]]] = {}
+    tuple_slots: dict[tuple[int, bool], list[Any]] = {}
+    tuple_pending_deps: dict[tuple[int, bool], int] = {}
+    # target 登记格式：(target_container, target_key, owner_tuple_key_or_None)
+    tuple_targets: dict[tuple[int, bool], list[tuple[Any, Any, tuple[int, bool] | None]]] = {}
     holder: list[Any] = [None]
-    # 栈指令：
-    # ("visit", target, target_key, node, skipped)
-    # ("tuple_fin", target, target_key, memo_key, slots)
-    stack: list[tuple[Any, ...]] = [("visit", holder, 0, root, False)]
+    # 栈指令：("visit", target, target_key, node, skipped, owner_tuple_key)
+    stack: list[tuple[Any, Any, Any, Any, bool, tuple[int, bool] | None]] = [
+        ("visit", holder, 0, root, False, None)
+    ]
 
     while stack:
-        frame = stack.pop()
-        op = frame[0]
-        if op == "tuple_fin":
-            _, target, target_key, memo_key, slots = frame
-            built = tuple(slots)
-            memo[memo_key] = built
-            target[target_key] = built
-            for patch_target, patch_key in pending_tuples.pop(memo_key, ()):
-                patch_target[patch_key] = built
-            continue
-
-        _, target, target_key, node, skipped = frame
+        _, target, target_key, node, skipped, owner_key = stack.pop()
         if isinstance(node, str):
             target[target_key] = node if (skipped or transform_str is None) else transform_str(node)
             continue
 
-        if isinstance(node, dict):
+        if isinstance(node, Mapping):
             key = (id(node), skipped)
             if key in memo:
                 target[target_key] = memo[key]
@@ -260,7 +265,7 @@ def _iter_transform(
             target[target_key] = out_d
             for k, v in reversed(list(node.items())):
                 child_skipped = skipped or (isinstance(k, str) and k in skip_keys)
-                stack.append(("visit", out_d, k, v, child_skipped))
+                stack.append(("visit", out_d, k, v, child_skipped, None))
             continue
 
         if isinstance(node, list):
@@ -272,7 +277,7 @@ def _iter_transform(
             memo[key] = out_l
             target[target_key] = out_l
             for idx in range(len(node) - 1, -1, -1):
-                stack.append(("visit", out_l, idx, node[idx], skipped))
+                stack.append(("visit", out_l, idx, node[idx], skipped, None))
             continue
 
         if isinstance(node, tuple):
@@ -280,17 +285,40 @@ def _iter_transform(
             if key in memo:
                 target[target_key] = memo[key]
                 continue
-            if key in pending_tuples:
-                pending_tuples[key].append((target, target_key))
+            if key in tuple_slots:
+                target[target_key] = _PendingTupleRef(key)
+                tuple_targets[key].append((target, target_key, owner_key))
+                if owner_key is not None:
+                    tuple_pending_deps[owner_key] += 1
                 continue
-            slots = [None] * len(node)
-            pending_tuples[key] = []
-            stack.append(("tuple_fin", target, target_key, key, slots))
+            slots: list[Any] = [None] * len(node)
+            tuple_slots[key] = slots
+            tuple_pending_deps[key] = 0
+            tuple_targets[key] = [(target, target_key, owner_key)]
+            target[target_key] = _PendingTupleRef(key)
+            if owner_key is not None:
+                tuple_pending_deps[owner_key] += 1
             for idx in range(len(node) - 1, -1, -1):
-                stack.append(("visit", slots, idx, node[idx], skipped))
+                stack.append(("visit", slots, idx, node[idx], skipped, key))
             continue
 
         target[target_key] = node
+
+    # 拓扑收敛构建全部 tuple（Python 不存在纯 tuple 环，所有环必经 list/dict 切断，因此必终止）
+    ready = [k for k, deps in tuple_pending_deps.items() if deps == 0]
+    while ready:
+        cur_key = ready.pop()
+        built = tuple(tuple_slots.pop(cur_key))
+        memo[cur_key] = built
+        for tgt, tgt_key, parent_tuple_key in tuple_targets.pop(cur_key, ()):
+            tgt[tgt_key] = built
+            if parent_tuple_key is not None:
+                tuple_pending_deps[parent_tuple_key] -= 1
+                if tuple_pending_deps[parent_tuple_key] == 0:
+                    ready.append(parent_tuple_key)
+
+    if tuple_slots:
+        raise RuntimeError("检测到无法拓扑解析的纯 tuple 循环引用")
 
     return holder[0]
 
@@ -306,12 +334,12 @@ def _collect_reserved_markers(root: Any) -> set[str]:
             if "[[PII_" in node:
                 markers.update(_MARKER_RE.findall(node))
             continue
-        if isinstance(node, (dict, list, tuple)):
+        if isinstance(node, (Mapping, list, tuple)):
             nid = id(node)
             if nid in seen:
                 continue
             seen.add(nid)
-            if isinstance(node, dict):
+            if isinstance(node, Mapping):
                 stack.extend(node.values())
             else:
                 stack.extend(node)
@@ -385,12 +413,17 @@ class _RedactionContext:
                     or (len(after) >= 2 and after[0] == "-" and after[1].isascii() and after[1].isdigit())
                 ):
                     return orig
-                if has_space and len(after) >= 2 and after[0] == " " and after[1].isascii() and after[1].isdigit():
+                if has_space and (
+                    (len(before) >= 2 and before[-1] == " " and before[-2].isascii() and before[-2].isdigit())
+                    or (len(after) >= 2 and after[0] == " " and after[1].isascii() and after[1].isdigit())
+                ):
                     return orig
 
                 digits = cand.replace(" ", "").replace("-", "")
-                # 跳过带国码的 13 位大陆手机号，使其独立受 mask_phone 开关控制
-                if len(digits) == 13 and digits.startswith("861") and digits[3] in "3456789":
+                # 跳过带国码的 13 位 861... 与 15 位 00861... 大陆手机号，使其独立受 mask_phone 开关控制
+                if (len(digits) == 13 and digits.startswith("861") and digits[3] in "3456789") or (
+                    len(digits) == 15 and digits.startswith("00861") and digits[5] in "3456789"
+                ):
                     return orig
                 return self.register("CARD", orig) if _is_valid_luhn(digits) else orig
 

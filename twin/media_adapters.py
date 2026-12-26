@@ -7,14 +7,17 @@ OpenAI 兼容接口的按需最小实现，以及只读能力探测函数。
 from __future__ import annotations
 
 import base64
+import io
 import logging
 import os
+import re
 import shutil
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from twin.privacy import _to_bool
+from twin.privacy import _to_bool, redact_text
 
 log = logging.getLogger("twin.media_adapters")
 
@@ -27,12 +30,42 @@ _BUNDLED_SILKDEC = (
 )
 
 
-def _sanitize_exc_message(exc: Exception, api_key: str) -> str:
+def _sanitize_exc_message(exc: Exception, *api_keys: Any) -> str:
+    """脱敏异常文本中的 API Key（原串、URL/JSON 转义、前后截断片段及通用密钥模式）。"""
     msg = str(exc)
-    key = (api_key or "").strip()
-    if key and key in msg:
-        msg = msg.replace(key, "***")
-    return msg
+    keys: list[str] = []
+    for raw_key in api_keys:
+        if isinstance(raw_key, str):
+            k = raw_key.strip()
+            if len(k) >= 6 and k not in keys:
+                keys.append(k)
+    keys.sort(key=len, reverse=True)
+    for key in keys:
+        if len(key) >= 10:
+            trunc_pat = re.compile(
+                re.escape(key[:6]) + r"[^\s\"']{0,20}(?:\.\.\.|…)[^\s\"']{0,20}" + re.escape(key[-4:])
+            )
+            msg = trunc_pat.sub("***", msg)
+        for variant in (
+            key,
+            urllib.parse.quote(key, safe=""),
+            urllib.parse.quote_plus(key),
+            key.replace("/", r"\/"),
+        ):
+            if variant and variant in msg:
+                msg = msg.replace(variant, "***")
+    redacted, _, _ = redact_text(
+        msg,
+        {
+            "enabled": True,
+            "mask_secret": True,
+            "mask_phone": False,
+            "mask_id_card": False,
+            "mask_bank_card": False,
+            "mask_email": False,
+        },
+    )
+    return redacted
 
 
 def _is_native_executable(path: str) -> bool:
@@ -40,7 +73,15 @@ def _is_native_executable(path: str) -> bool:
         return False
     if sys.platform == "win32":
         return True
-    return not path.lower().endswith(".exe") and os.access(path, os.X_OK)
+    # 同时校验原始路径与符号链接真实目标后缀，防无后缀软链接绕过 .exe 拒绝
+    if Path(path).suffix.lower() == ".exe":
+        return False
+    try:
+        if Path(path).resolve().suffix.lower() == ".exe":
+            return False
+    except OSError:
+        return False
+    return os.access(path, os.X_OK)
 
 
 @runtime_checkable
@@ -150,21 +191,36 @@ class OpenAIWhisperTranscriber:
         if not path.is_file():
             log.debug("音频文件不存在，跳过转写: %s", path)
             return None
-        size = path.stat().st_size
-        if size <= 0 or size > self.max_bytes:
-            log.warning("音频文件大小超限或为空 (%d B，上限 %d B): %s", size, self.max_bytes, path)
+        with path.open("rb") as fh:
+            raw = fh.read(self.max_bytes + 1)
+        if not raw or len(raw) > self.max_bytes:
+            log.warning("音频文件大小超限或为空 (%d B，上限 %d B): %s", len(raw), self.max_bytes, path)
             return None
-        client = self._get_client()
+        buf = io.BytesIO(raw)
+        buf.name = path.name
+        resp: Any = None
+        err_msg: str | None = None
+        missing_key_msg: str | None = None
         try:
-            with path.open("rb") as fh:
-                resp = client.audio.transcriptions.create(
-                    model=self.model,
-                    file=fh,
-                    language=language,
-                    timeout=self.timeout,
-                )
-        except Exception as exc:  # noqa: BLE001 - 外部 OpenAI 兼容网关边界，脱敏回显密钥后统一转抛 RuntimeError
-            raise RuntimeError(_sanitize_exc_message(exc, self.api_key)) from None
+            client = self._get_client()
+            resp = client.audio.transcriptions.create(
+                model=self.model,
+                file=buf,
+                language=language,
+                timeout=self.timeout,
+            )
+        except ValueError as exc:
+            raw_msg = str(exc)
+            if raw_msg == "未配置 ASR api_key":
+                missing_key_msg = raw_msg
+            else:
+                err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+        except Exception as exc:  # noqa: BLE001 - 外部 OpenAI 兼容网关边界，脱敏回显密钥后在 except 外重抛以切断 __context__
+            err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+        if missing_key_msg is not None:
+            raise ValueError(missing_key_msg)
+        if err_msg is not None:
+            raise RuntimeError(err_msg)
         text = getattr(resp, "text", None)
         if text is None and isinstance(resp, dict):
             text = resp.get("text")
@@ -224,8 +280,11 @@ class OpenAIVisionDescriber:
         prompt = "请用简洁客观的一句话描述这张聊天图片的核心内容（不超过 40 字）。"
         if hint.strip():
             prompt = f"{prompt}补充语境：{hint.strip()[:60]}"
-        client = self._get_client()
+        resp: Any = None
+        err_msg: str | None = None
+        missing_key_msg: str | None = None
         try:
+            client = self._get_client()
             resp = client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -240,8 +299,18 @@ class OpenAIVisionDescriber:
                 max_tokens=120,
                 timeout=self.timeout,
             )
-        except Exception as exc:  # noqa: BLE001 - 外部 OpenAI 兼容网关边界，脱敏回显密钥后统一转抛 RuntimeError
-            raise RuntimeError(_sanitize_exc_message(exc, self.api_key)) from None
+        except ValueError as exc:
+            raw_msg = str(exc)
+            if raw_msg == "未配置 VLM api_key":
+                missing_key_msg = raw_msg
+            else:
+                err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+        except Exception as exc:  # noqa: BLE001 - 外部 OpenAI 兼容网关边界，脱敏回显密钥后在 except 外重抛以切断 __context__
+            err_msg = _sanitize_exc_message(exc, self.api_key, getattr(self._client, "api_key", ""))
+        if missing_key_msg is not None:
+            raise ValueError(missing_key_msg)
+        if err_msg is not None:
+            raise RuntimeError(err_msg)
         choices = getattr(resp, "choices", None) or []
         if not choices:
             return None
