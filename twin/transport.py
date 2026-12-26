@@ -69,6 +69,8 @@ def _load_win32clipboard() -> Any:
 def _pack_hdrop_bytes(paths: list[str] | tuple[str, ...]) -> bytes:
     """将文件路径序列打包为 Win32 CF_HDROP 所需的 DROPFILES 字节流（UTF-16-LE 双零结尾）。"""
     header = struct.pack("<Illii", 20, 0, 0, 0, 1)
+    if not paths:
+        return header + b"\0\0"
     body = ("\0".join(paths) + "\0").encode("utf-16-le") + b"\0\0"
     return header + body
 
@@ -117,15 +119,19 @@ def _normalize_file_list(paths: list[str] | tuple[str, ...]) -> list[str]:
     return sorted(os.path.normcase(os.path.abspath(str(p))) for p in paths)
 
 
+def _norm_clip_text(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
 class _ClipboardSnapshot:
     """跨平台剪贴板快照：Windows 优先备份常见数据格式，否则降级 pyperclip 纯文本。
 
     安全策略：
     - 仅备份 ``CF_UNICODETEXT``/``CF_TEXT``/``CF_DIB``/``CF_DIBV5``/``CF_HDROP`` 及
       ``HTML Format``/``Rich Text Format``，跳过句柄与延时渲染易失效格式。
-    - 限制快照总内存 <= 16MB，超限跳过对应格式并记录告警。
-    - 记录 ``GetClipboardSequenceNumber()``；恢复时若序号变化且不匹配本次发送内容，
-      拒绝覆写以保护用户新复制的数据。
+    - 限制快照总内存 <= 16MB，超限跳过对应格式并记录告警；若存在未备份格式则避免盲目清空。
+    - 记录 ``GetClipboardSequenceNumber()``：序号未变化直接跳过 ``EmptyClipboard()``；
+      序号变化且不匹配本次发送内容（含搜索联系人名/正文/图片）时拒绝覆写。
     """
 
     def __init__(
@@ -141,6 +147,7 @@ class _ClipboardSnapshot:
         self._backend = ""
         self._saved = False
         self._seq_num: int | None = None
+        self._skipped_any = False
         self._entries: list[tuple[int, Any]] = []
         self._text_backup: str | None = None
 
@@ -169,6 +176,7 @@ class _ClipboardSnapshot:
         self._backend = ""
         self._saved = False
         self._seq_num = None
+        self._skipped_any = False
         self._entries = []
         self._text_backup = None
 
@@ -186,27 +194,31 @@ class _ClipboardSnapshot:
                     is_std = fmt in _SAFE_STANDARD_FORMATS
                     is_reg = fmt in reg_map
                     if not (is_std or is_reg):
+                        self._skipped_any = True
                         log.debug("跳过非白名单/易失效剪贴板格式: %s", fmt)
                         fmt = cb.EnumClipboardFormats(fmt)
                         continue
                     try:
                         raw = cb.GetClipboardData(fmt)
                     except Exception as exc:  # noqa: BLE001 - 延时渲染格式可能抛异常
+                        self._skipped_any = True
                         log.debug("读取剪贴板格式 %s 失败，已跳过: %s", fmt, exc)
                         fmt = cb.EnumClipboardFormats(fmt)
                         continue
 
                     if fmt == CF_HDROP and isinstance(raw, (tuple, list)):
                         payload: Any = _pack_hdrop_bytes(list(raw))
-                    elif isinstance(raw, (bytes, bytearray, str)):
-                        payload = bytes(raw) if isinstance(raw, bytearray) else raw
+                    elif isinstance(raw, (bytes, bytearray, memoryview, str)):
+                        payload = bytes(raw) if isinstance(raw, (bytearray, memoryview)) else raw
                     else:
+                        self._skipped_any = True
                         log.debug("跳过非数据型剪贴板格式 %s (type=%s)", fmt, type(raw).__name__)
                         fmt = cb.EnumClipboardFormats(fmt)
                         continue
 
                     size = _estimate_clip_size(payload)
                     if total_bytes + size > self.max_bytes:
+                        self._skipped_any = True
                         log.warning(
                             "剪贴板快照超过上限 (%d B)，跳过格式 %s（当前格式大小 %d B）",
                             self.max_bytes,
@@ -242,40 +254,55 @@ class _ClipboardSnapshot:
             log.debug("pyperclip 备份纯文本剪贴板失败: %s", exc)
             return False
 
+    @staticmethod
+    def _collect_expected_texts(
+        expected_written_text: str | None,
+        expected_written_texts: tuple[str, ...] | list[str],
+    ) -> list[str]:
+        out: list[str] = []
+        if expected_written_text is not None:
+            out.append(expected_written_text)
+        for item in expected_written_texts:
+            if item is not None and item not in out:
+                out.append(item)
+        return out
+
     def _matches_expected_write(
         self,
         cb: Any,
-        expected_written_text: str | None,
+        expected_texts: list[str],
         expected_written_files: list[str] | None,
     ) -> bool:
         """检查当前剪贴板是否仍等于本次发送刚写入的内容（未发生用户新复制）。"""
-        if expected_written_text is not None:
+        if expected_texts:
+            norm_expected = {_norm_clip_text(t) for t in expected_texts}
             try:
                 cur_text = cb.GetClipboardData(CF_UNICODETEXT)
-                return isinstance(cur_text, str) and cur_text == expected_written_text
-            except Exception as exc:  # noqa: BLE001 - 格式已变更则视为被用户覆盖
+                if isinstance(cur_text, str) and _norm_clip_text(cur_text) in norm_expected:
+                    return True
+            except Exception as exc:  # noqa: BLE001 - 格式已变更则继续尝试文件校验
                 log.debug("校验预期写入文本失败: %s", exc)
-                return False
         if expected_written_files:
             try:
                 cur_files = cb.GetClipboardData(CF_HDROP)
-                if not isinstance(cur_files, (tuple, list)):
-                    return False
-                return _normalize_file_list(list(cur_files)) == _normalize_file_list(expected_written_files)
+                if isinstance(cur_files, (tuple, list)):
+                    return _normalize_file_list(list(cur_files)) == _normalize_file_list(expected_written_files)
             except Exception as exc:  # noqa: BLE001 - 格式已变更则视为被用户覆盖
                 log.debug("校验预期写入文件失败: %s", exc)
-                return False
         return False
 
     def restore(
         self,
         *,
         expected_written_text: str | None = None,
+        expected_written_texts: tuple[str, ...] | list[str] = (),
         expected_written_files: list[str] | None = None,
     ) -> bool:
         """恢复剪贴板快照；吞掉恢复异常并记录日志，避免覆盖上层发送结果。"""
         if not self._saved:
             return False
+
+        expected_texts = self._collect_expected_texts(expected_written_text, expected_written_texts)
 
         if self._backend == "win32":
             cb = self._resolve_cb()
@@ -286,11 +313,17 @@ class _ClipboardSnapshot:
                 return False
             try:
                 cur_seq = _get_clip_seq_num(cb)
+                if self._seq_num is not None and cur_seq is not None and cur_seq == self._seq_num:
+                    log.debug("剪贴板序号未变化（%s），跳过 EmptyClipboard 恢复", cur_seq)
+                    return False
+                if self._skipped_any:
+                    log.warning("剪贴板快照存在未备份/超限格式，已放弃清空与部分恢复以免丢失用户数据")
+                    return False
                 if (
                     self._seq_num is not None
                     and cur_seq is not None
                     and cur_seq != self._seq_num
-                    and not self._matches_expected_write(cb, expected_written_text, expected_written_files)
+                    and not self._matches_expected_write(cb, expected_texts, expected_written_files)
                 ):
                     log.info(
                         "剪贴板序号已变化（%s -> %s）且不匹配本次发送内容，放弃恢复以免覆写用户新复制内容",
@@ -315,14 +348,26 @@ class _ClipboardSnapshot:
             pp = self._resolve_pp()
             if pp is None:
                 return False
-            if expected_written_text is not None:
+            if expected_texts or expected_written_files:
                 try:
                     cur_val = pp.paste()
-                    if cur_val != expected_written_text and cur_val != self._text_backup:
-                        log.info("纯文本剪贴板已被外部修改，放弃恢复以免覆写用户新复制内容")
-                        return False
-                except Exception as exc:  # noqa: BLE001 - 读取失败时仍记录并跳过覆盖
+                except Exception as exc:  # noqa: BLE001 - 读取失败时跳过覆盖
                     log.debug("校验 pyperclip 当前文本失败，跳过恢复: %s", exc)
+                    return False
+                if not isinstance(cur_val, str):
+                    return False
+                norm_cur = _norm_clip_text(cur_val)
+                norm_backup = _norm_clip_text(self._text_backup)
+                if not expected_texts:
+                    # 仅传入 expected_written_files（发图场景）：绝不覆写用户新复制的文本
+                    if norm_cur != norm_backup:
+                        log.info("发图期间纯文本剪贴板已被外部修改，放弃 pyperclip 覆写")
+                    return False
+                norm_expected = {_norm_clip_text(t) for t in expected_texts}
+                if norm_cur == norm_backup:
+                    return False
+                if norm_cur not in norm_expected:
+                    log.info("纯文本剪贴板已被外部修改，放弃恢复以免覆写用户新复制内容")
                     return False
             try:
                 pp.copy(self._text_backup)
@@ -360,7 +405,7 @@ def find_weixin_exe() -> str | None:
 class WeChatTransport:
     """真实微信 4.x 收发器（读：SQLCipher4 本地库增量轮询；写：UIA 优先 / 坐标+OCR 兜底 + 数据库落库回读）。"""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg: Any) -> None:
         from wechatauto import MediaDownloader, WeChatDB
         from wechatauto.param import WxParam
 
@@ -678,9 +723,11 @@ class WeChatTransport:
             time.sleep(0.8)
 
     def _resolve_self_wxid(self) -> str:
-        """获取己方 wxid；为空时尝试向 db 回查，绝不回退到 sender_id == 2 硬编码。"""
-        if self.self_wxid:
-            return self.self_wxid
+        """获取己方 wxid；为空或仅空白时尝试向 db 回查，绝不回退到 sender_id == 2 硬编码。"""
+        current = str(self.self_wxid or "").strip()
+        if current:
+            self.self_wxid = current
+            return current
         try:
             info = self.db.get_self_info() or {}
             cand = str(info.get("username") or getattr(self.db, "wxid", "") or "").strip()
@@ -692,8 +739,8 @@ class WeChatTransport:
         log.error("self_wxid 为空，无法安全校验消息发送方身份（已拒绝回退至 sender_id!=2）")
         return ""
 
-    def _session_watermark(self, wxid: str) -> tuple[int, set[tuple[int, int]]]:
-        """记录目标会话当前顶部消息的身份集合，作为本次发送回读的门槛。"""
+    def _session_watermark(self, wxid: str) -> tuple[int, set[tuple[int, int, str]]]:
+        """记录目标会话当前顶部消息的身份集合（含 shard），作为本次发送回读的门槛。"""
         try:
             rows = self.db.get_messages(wxid, limit=8) or []
         except _DB_ERRORS as exc:
@@ -702,10 +749,19 @@ class WeChatTransport:
         if not rows:
             return 0, set()
         seq = max(int(r.get("sort_seq") or 0) for r in rows)
-        ids = {(int(r.get("sort_seq") or 0), int(r.get("local_id") or 0)) for r in rows}
+        ids = {
+            (int(r.get("sort_seq") or 0), int(r.get("local_id") or 0), str(r.get("shard") or ""))
+            for r in rows
+        }
         return seq, ids
 
-    def _verify_landed(self, wxid: str, text: str, watermark: tuple[int, set[tuple[int, int]]], timeout: float = 8.0) -> bool:
+    def _verify_landed(
+        self,
+        wxid: str,
+        text: str,
+        watermark: tuple[int, set[tuple[int, int, str]]],
+        timeout: float = 8.0,
+    ) -> bool:
         """只在目标 wxid 的会话里回读，按 sender_username 确认文本确实发给了正确的人。"""
         self_wxid = self._resolve_self_wxid()
         if not self_wxid:
@@ -720,7 +776,7 @@ class WeChatTransport:
                 rows = []
             for m in rows:
                 seq = int(m.get("sort_seq") or 0)
-                ident = (seq, int(m.get("local_id") or 0))
+                ident = (seq, int(m.get("local_id") or 0), str(m.get("shard") or ""))
                 if seq < base_seq or ident in seen_ids:
                     continue
                 if (m.get("sender_username") or "") != self_wxid:
@@ -734,7 +790,7 @@ class WeChatTransport:
     def _verify_image_landed(
         self,
         wxid: str,
-        watermark: tuple[int, set[tuple[int, int]]],
+        watermark: tuple[int, set[tuple[int, int, str]]],
         timeout: float = 8.0,
     ) -> bool:
         """只在目标 wxid 的会话里回读图片消息，彻底规避 vendor guia.py 模糊查找与 sender_id!=2。"""
@@ -751,7 +807,7 @@ class WeChatTransport:
                 rows = []
             for m in rows:
                 seq = int(m.get("sort_seq") or 0)
-                ident = (seq, int(m.get("local_id") or 0))
+                ident = (seq, int(m.get("local_id") or 0), str(m.get("shard") or ""))
                 if seq < base_seq or ident in seen_ids:
                     continue
                 if (m.get("sender_username") or "") != self_wxid:
@@ -767,6 +823,8 @@ class WeChatTransport:
         if "@chatroom" in wxid:
             return False, "禁止向群聊发送"
         with self._send_lock:
+            if not self._resolve_self_wxid():
+                return False, "无法确定己方 wxid，已中止发送以避免无法校验或重复发送"
             if not self.ensure_wechat_awake() or self._gui is None:
                 return False, "微信主窗口未就绪（可能未登录或锁屏）"
             self._wait_user_idle()
@@ -783,7 +841,10 @@ class WeChatTransport:
                 return False, f"发送异常: {e}"
             finally:
                 try:
-                    snap.restore(expected_written_text=text)
+                    snap.restore(
+                        expected_written_text=text,
+                        expected_written_texts=(text, display_label),
+                    )
                 except Exception as exc:  # noqa: BLE001 - 吞掉剪贴板恢复异常，绝不覆盖发送结果
                     log.warning("恢复剪贴板快照时发生未预期异常: %s", exc)
             if self._verify_landed(wxid, text, watermark):
@@ -795,6 +856,8 @@ class WeChatTransport:
         if "@chatroom" in wxid:
             return False, "禁止向群聊发图"
         with self._send_lock:
+            if not self._resolve_self_wxid():
+                return False, "无法确定己方 wxid，已中止发送以避免无法校验或重复发送"
             if not self.ensure_wechat_awake() or self._gui is None:
                 return False, "微信主窗口未就绪"
             self._wait_user_idle()
@@ -812,7 +875,10 @@ class WeChatTransport:
                 return False, f"发图异常: {e}"
             finally:
                 try:
-                    snap.restore(expected_written_files=[abs_img])
+                    snap.restore(
+                        expected_written_files=[abs_img],
+                        expected_written_texts=(display_label,),
+                    )
                 except Exception as exc:  # noqa: BLE001 - 吞掉剪贴板恢复异常，绝不覆盖发送结果
                     log.warning("发图后恢复剪贴板快照时发生未预期异常: %s", exc)
             if self._verify_image_landed(wxid, watermark):

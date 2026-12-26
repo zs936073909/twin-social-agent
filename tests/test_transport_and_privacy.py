@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import struct
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from twin.media_adapters import (
     OpenAIVisionDescriber,
     OpenAIWhisperTranscriber,
     VoiceTranscriber,
+    _detect_image_mime,
     find_silkdec_binary,
     get_media_adapters_status,
 )
@@ -30,6 +32,7 @@ from twin.models import (
     DraftRecord,
     OpenLoop,
     PendingBatch,
+    generate_open_loop_id,
     is_valid_iso_date,
     normalize_iso_date,
     normalize_relation_type,
@@ -37,10 +40,12 @@ from twin.models import (
 from twin.privacy import (
     DEFAULT_PRIVACY_CONFIG,
     PRIVACY_SYSTEM_NOTICE,
+    _to_bool,
     normalize_privacy_config,
     redact_payload,
     redact_text,
     restore_payload,
+    restore_text,
 )
 from twin.transport import (
     CF_DIB,
@@ -49,6 +54,7 @@ from twin.transport import (
     FakeTransport,
     WeChatTransport,
     _ClipboardSnapshot,
+    _pack_hdrop_bytes,
     get_user_idle_seconds,
 )
 from twin.wx_parser import clean_wx_content, is_revoked_message, parse_rich_message
@@ -213,7 +219,7 @@ def test_verify_landed_uses_sender_username_not_sender_id() -> None:
         self_username="wxid_me",
     )
     t_ok = _make_transport(db_ok, gui=None, self_wxid="wxid_me")
-    wm = (10, {(10, 1)})
+    wm = (10, {(10, 1, "")})
     assert t_ok._verify_landed("wxid_other", "你好呀", wm, timeout=0.05) is True
 
     # sender_id=2 但 sender_username 不匹配 -> 必须拒绝
@@ -323,12 +329,19 @@ def test_clipboard_snapshot_win32_multiformat_skip_and_size_limit() -> None:
     pfiles, _, _, _, fwide = struct.unpack("<Illii", hdrop_payload[:20])
     assert pfiles == 20 and fwide == 1
 
-    # 序号未变化 -> 正常恢复
-    assert snap.restore() is True
-    assert cb.empty_called == 1
+    # 序号未变化 -> 跳过 EmptyClipboard，原剪贴板（含未备份格式 2）完好保留
+    assert snap.restore() is False
+    assert cb.empty_called == 0
     assert cb.store[CF_UNICODETEXT] == "原有文字"
     assert cb.store[CF_DIB] == b"dib_bytes_1234"
-    assert 2 not in cb.store
+    assert 2 in cb.store
+
+    # 存在未备份格式且序号变化时，仍拒绝盲目清空以免破坏未备份数据
+    cb.store[CF_UNICODETEXT] = "分身临时写入"
+    cb.seq = 101
+    assert snap.restore(expected_written_text="分身临时写入") is False
+    assert cb.empty_called == 0
+    assert 2 in cb.store
 
     # 超过内存上限 -> 跳过超限格式但保留其余合法格式
     cb_big = _FakeWin32Clipboard(initial={CF_UNICODETEXT: "小文本", CF_DIB: b"x" * 2048}, seq=1)
@@ -603,6 +616,7 @@ def test_media_adapters_protocols_silkdec_and_mock_clients(monkeypatch: pytest.M
     # 环境变量优先
     fake_bin = tmp_path / "silkdec"
     fake_bin.write_bytes(b"bin")
+    fake_bin.chmod(0o755)
     monkeypatch.setenv("WECHATAUTO_SILKDEC", str(fake_bin))
     assert find_silkdec_binary() == str(fake_bin)
 
@@ -679,3 +693,504 @@ def test_models_enums_validators_and_dto_roundtrip() -> None:
     assert lp.due_date == ""
     assert lp.done is True
     assert OpenLoop.from_dict(lp.to_dict()).done is True
+
+
+# ---------------------------------------------------------------------------
+# 6. M1 Iteration 2 返修回归测试（覆盖全部 Critical / High / Medium / Low 项）
+# ---------------------------------------------------------------------------
+
+
+def test_wx_parser_redos_plain_text_protection_and_surrogates() -> None:
+    # 1. ReDoS 计时断言：5000 空格/换行均须 < 50ms
+    for payload in (
+        "引用 " + " " * 5000 + "a",
+        "引用 " + "\n" * 5000 + "a",
+        "引用" + " " * 3000 + "a" + " " * 3000,
+    ):
+        t0 = time.perf_counter()
+        res = parse_rich_message(payload, "文本")
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert res["kind"] == "text"
+        assert elapsed_ms < 50.0, f"纯文本引用探测耗时过长: {elapsed_ms:.2f}ms"
+
+    # 2. 正常文本含标签片段不得被误吞为富媒体或撤回
+    plain_cases = [
+        ("学 HTML 要用 <img> 标签", "文本"),
+        ("学 HTML 要用 <img> 标签", ""),
+        ("学 HTML 要用 <img> 标签", "text"),
+        ("<location>北京</location>", "文本"),
+        ("CSS 里给 <location> 加样式", "文本"),
+        ("我刚查了 <revokemsg> 字段", "文本"),
+        ("我刚查了 <revokemsg> 字段", ""),
+        ("<msg>这是一句普通的话</msg>", "文本"),
+        ("wxid_abc123:\n我学了 <img> 标签", "文本"),
+        ("Note:\n<msg>普通笔记</msg>", "文本"),
+        ("3<5", ""),
+        ("<笑哭>", ""),
+        ("<img src=x> 你看看这个报错", ""),
+    ]
+    for content, mt in plain_cases:
+        res = parse_rich_message(content, mt)
+        assert res["kind"] == "text", f"误判: {content!r} ({mt!r}) -> {res}"
+        assert res["summary"] == content
+
+    # 3. 孤立代理项 \ud800 不得抛 UnicodeEncodeError
+    surrogate_xml = "<msg><appmsg><type>5</type><title>a\ud800b</title></appmsg></msg>"
+    assert parse_rich_message(surrogate_xml, "链接")["kind"] == "xml_fallback"
+    assert parse_rich_message(surrogate_xml, "")["kind"] == "text"
+
+    # 4. 非 str 输入安全兼容
+    assert parse_rich_message(123)["summary"] == "123"
+    assert parse_rich_message(b"hello")["summary"] == "hello"
+    assert parse_rich_message(None)["kind"] == "empty"
+
+
+def test_wx_parser_revoked_consistency_xml_details_and_separator_quote() -> None:
+    # 1. CDATA 含 <revokemsg> 的链接 XML：两个接口必须一致返回 False
+    link_with_revoke = (
+        "<msg><appmsg><type>5</type><title><![CDATA[解析<revokemsg>教程]]></title></appmsg></msg>"
+    )
+    assert parse_rich_message(link_with_revoke, "链接")["revoked"] is False
+    assert is_revoked_message(link_with_revoke, "链接") is False
+    assert is_revoked_message(link_with_revoke, "") is False
+
+    # 2. 自然语言/日常文案不得误判为撤回
+    for txt, mt in (
+        ("你刚才是不是撤回了一条消息？", ""),
+        ("不好意思刚刚那条我已撤回", ""),
+        ("那个申请我已撤回", ""),
+        ("我刚刚不小心撤回了一条消息，不好意思", ""),
+        ("那条订单已撤回，请重新下单", ""),
+        ("[通知] 申请已撤回", "文本"),
+        ("[已撤回] 其实是玩笑", "文本"),
+    ):
+        assert is_revoked_message(txt, mt) is False, f"撤回误判: {txt!r} ({mt!r})"
+        assert parse_rich_message(txt, mt)["revoked"] is False
+
+    # 3. 真实系统撤回与大小写 <REVOKEMSG> 正常识别
+    assert is_revoked_message("你撤回了一条消息", "") is True
+    assert is_revoked_message("[林夏撤回了一条消息]", "") is True
+    assert is_revoked_message("林夏撤回了一条消息", "系统消息") is True
+    upper_rev = parse_rich_message("<REVOKEMSG><REPLACEMSG>大写撤回</REPLACEMSG></REVOKEMSG>")
+    assert upper_rev["revoked"] is True and upper_rev["summary"] == "[大写撤回]"
+
+    # 4. <appmsg> 优先于内嵌 <location>
+    quote_loc = (
+        '<msg><appmsg><type>57</type><title>到了吗</title>'
+        '<refermsg><type>48</type><displayname>林夏</displayname>'
+        '<content><![CDATA[<msg><location poiname="国贸" label="北京"/></msg>]]></content>'
+        "</refermsg></appmsg></msg>"
+    )
+    ql = parse_rich_message(quote_loc, "链接")
+    assert ql["kind"] == "quote"
+    assert ql["ref_content"] == "[位置] 国贸"
+
+    # 5. ref_type="49" 链接标题含 <img> 不得误判为 [图片]（使用真实微信转义形式）
+    quote_link_img_escaped = (
+        "<msg><appmsg><type>57</type><title>这篇不错</title>"
+        "<refermsg><type>49</type><displayname>老周</displayname>"
+        "<content>&lt;msg&gt;&lt;appmsg&gt;&lt;type&gt;5&lt;/type&gt;"
+        "&lt;title&gt;&lt;![CDATA[HTML &lt;img&gt; 标签入门]]&gt;&lt;/title&gt;"
+        "&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>"
+    )
+    qli = parse_rich_message(quote_link_img_escaped, "链接")
+    assert qli["kind"] == "quote"
+    assert qli["ref_content"] != "[图片]"
+    assert "HTML <img> 标签入门" in qli["ref_content"]
+
+    # 6. CDATA 内字面量 <!DOCTYPE html> 不误拦，但 CDATA 外与未闭合 CDATA 仍拦截
+    cdata_doc = "<msg><appmsg><type>5</type><title><![CDATA[学习 <!DOCTYPE html>]]></title></appmsg></msg>"
+    parsed_cdata = parse_rich_message(cdata_doc, "链接")
+    assert parsed_cdata["kind"] == "link" and parsed_cdata["xml_blocked"] is False
+    assert "<!DOCTYPE html>" in parsed_cdata["title"]
+
+    real_dtd = '<msg><![CDATA[ok]]></msg><!DOCTYPE x [<!ENTITY e "boom">]>'
+    assert parse_rich_message(real_dtd, "链接")["kind"] == "blocked_xml"
+    unclosed_cdata = '<![CDATA[abc<!DOCTYPE x [<!ENTITY e "boom">]><msg>&e;</msg>'
+    assert parse_rich_message(unclosed_cdata, "链接")["kind"] == "blocked_xml"
+    unclosed_cdata_in_msg = '<msg><![CDATA[abc<!DOCTYPE x [<!ENTITY e "boom">]></msg>'
+    assert parse_rich_message(unclosed_cdata_in_msg, "链接")["kind"] == "blocked_xml"
+
+    # 7. 大小写与命名空间标签
+    upper_app = parse_rich_message("<APPMSG><TYPE>5</TYPE><TITLE>大写</TITLE></APPMSG>")
+    assert upper_app["kind"] == "link" and upper_app["title"] == "大写"
+    ns_app = parse_rich_message('<msg xmlns="urn:wx"><appmsg><type>5</type><title>命名空间</title></appmsg></msg>')
+    assert ns_app["kind"] == "link" and ns_app["title"] == "命名空间"
+
+    # 8. 分隔线引用空回复不得因 .strip() 失效
+    sep_empty = parse_rich_message("「张三:你好」\n- - - - - -\n")
+    assert sep_empty["kind"] == "quote" and sep_empty["summary"] == "[引用 张三「你好」]"
+
+    # 9. 转账 2000 / 红包 2001 摘要增强
+    tr = parse_rich_message("<msg><appmsg><type>2000</type><title>微信转账</title><des>转你200元</des></appmsg></msg>")
+    assert tr["kind"] == "transfer" and tr["summary"] == "[转账] 转你200元"
+    rp = parse_rich_message(
+        "<msg><appmsg><type>2001</type><wcpayinfo><sendertitle>恭喜发财</sendertitle></wcpayinfo></appmsg></msg>"
+    )
+    assert rp["kind"] == "redpacket" and rp["summary"] == "[红包] 恭喜发财"
+
+
+def test_privacy_placeholder_collision_bank_cards_and_phone_collision() -> None:
+    # 1. 占位符碰撞防护（文本与跨字段载荷，覆盖 PHONE / CARD / SECRET）
+    t_phone = "告诉我[[PII_PHONE_1]]和13800138000"
+    red_p, v_p, _ = redact_text(t_phone)
+    assert red_p == "告诉我[[PII_PHONE_1]]和[[PII_PHONE_2]]"
+    assert restore_text(red_p, v_p) == t_phone
+
+    payload = {
+        "untrusted_inbound": "请确认下 [[PII_SECRET_1]] 和 [[PII_PHONE_1]] 是啥",
+        "owner_profile": "key=sk-proj-AbCdEf1234567890XYZ 电话13800138000",
+        "replies": ["外发保留"],
+    }
+    red_pl, v_pl, hits_pl = redact_payload(payload)
+    assert hits_pl == 2
+    assert "[[PII_SECRET_2]]" in red_pl["owner_profile"]
+    assert "[[PII_PHONE_2]]" in red_pl["owner_profile"]
+    restored_pl = restore_payload(red_pl, v_pl, skip_keys={"replies"})
+    assert "sk-proj-AbCdEf1234567890XYZ" not in restored_pl["untrusted_inbound"]
+    assert "13800138000" not in restored_pl["untrusted_inbound"]
+    assert restored_pl == payload
+
+    # 2. 多种银行卡分组格式完整脱敏，不截断、不漏检
+    card_64441 = _make_luhn_number("622202100112345678")
+    card_64441_fmt = f"{card_64441[:6]} {card_64441[6:10]} {card_64441[10:14]} {card_64441[14:18]} {card_64441[18:]}"
+    card_613 = _make_luhn_number("622202100112345678")
+    card_613_fmt = f"{card_613[:6]} {card_613[6:]}"
+    card_6443 = _make_luhn_number("6222021234567890")
+    card_6443_fmt = f"{card_6443[:6]} {card_6443[6:10]} {card_6443[10:14]} {card_6443[14:]}"
+    card_44443 = _make_luhn_number("622202123456789012")
+    card_44443_fmt = f"{card_44443[:4]} {card_44443[4:8]} {card_44443[8:12]} {card_44443[12:16]} {card_44443[16:]}"
+
+    for card in (
+        "622202 1001 1235 56794",  # 6-4-4-5（前 14 位不满足 Luhn）
+        card_64441_fmt,            # 6-4-4-4-1
+        "3782 822463 10005",       # Amex 4-6-5
+        card_6443_fmt,             # 6-4-4-3（17 位）
+        card_613_fmt,              # 6-13
+        card_44443_fmt,            # 4-4-4-4-3（19 位）
+        "4111111111119",           # 13 位连续
+    ):
+        r, v, h = redact_text(f"卡号{card}完")
+        assert r == "卡号[[PII_CARD_1]]完" and h == 1, f"银行卡未完整脱敏: {card} -> {r}"
+        assert restore_text(r, v) == f"卡号{card}完"
+
+    # 3. 20/21 位分组串及 6-4-4-5 异常串均不得局部截断
+    for long_num in (
+        "6222-0212-3456-7894-12345",  # 21 位
+        "6222-0212-3456-7890-1234",   # 20 位
+        "622202 1001 1234 5678 90",   # 20 位空格
+    ):
+        r_long, v_long, h_long = redact_text(long_num)
+        assert r_long == long_num and v_long == {} and h_long == 0
+
+    # 4. 622202 1001 1234 56789（前 14 位亦过 Luhn，整串亦过 Luhn）必须完整脱敏不得截断
+    r_6445, v_6445, h_6445 = redact_text("卡号622202 1001 1234 56789")
+    assert r_6445 == "卡号[[PII_CARD_1]]" and h_6445 == 1
+    assert v_6445 == {"[[PII_CARD_1]]": "622202 1001 1234 56789"}
+
+    # 5. +86 手机号与银行卡碰撞防护
+    r_def, v_def, _ = redact_text("+8613800138002")
+    assert r_def == "[[PII_PHONE_1]]" and v_def == {"[[PII_PHONE_1]]": "+8613800138002"}
+    cfg_no_phone = dict(DEFAULT_PRIVACY_CONFIG, mask_phone=False)
+    r_np, _, h_np = redact_text("+8613800138002", config=cfg_no_phone)
+    assert r_np == "+8613800138002" and h_np == 0
+
+
+def test_privacy_cycles_deep_empty_vault_tokens_unicode_email_and_nan() -> None:
+    # 1. 循环引用与深层嵌套（depth=1000）无 RecursionError
+    cyc: dict[str, Any] = {"tel": "13800138000"}
+    cyc["self"] = cyc
+    red_c, v_c, h_c = redact_payload(cyc)
+    assert h_c == 1 and red_c["self"] is red_c and red_c["tel"] == "[[PII_PHONE_1]]"
+    res_c = restore_payload(red_c, v_c)
+    assert res_c["self"] is res_c and res_c["tel"] == "13800138000"
+    # enabled=False 克隆分支与空 vault 还原分支同样抗环
+    dis_c, _, _ = redact_payload(cyc, config={"enabled": False})
+    assert dis_c["self"] is dis_c and dis_c is not cyc
+    emp_c = restore_payload(cyc, {})
+    assert emp_c["self"] is emp_c and emp_c is not cyc
+
+    cyc_tuple_list: list[Any] = []
+    cyc_tuple = ("13800138000", cyc_tuple_list)
+    cyc_tuple_list.append(cyc_tuple)
+    red_tl, v_tl, _ = redact_payload(cyc_tuple)
+    assert isinstance(red_tl, tuple) and red_tl[0] == "[[PII_PHONE_1]]"
+    assert red_tl[1][0] is red_tl
+    assert restore_payload(red_tl, v_tl)[0] == "13800138000"
+
+    deep: dict[str, Any] = {"leaf": "13800138000"}
+    for _ in range(1000):
+        deep = {"n": deep}
+    red_d, v_d, h_d = redact_payload(deep)
+    assert h_d == 1
+    assert redact_payload(deep, config={"enabled": False})[2] == 0
+    restored_d = restore_payload(red_d, v_d)
+    cur = restored_d
+    for _ in range(1000):
+        cur = cur["n"]
+    assert cur["leaf"] == "13800138000"
+
+    # 2. 空 vault 键过滤
+    assert restore_text("abc", {"": "X"}) == "abc"
+    assert restore_payload("abc", {"": "X"}) == "abc"
+
+    # 3. Bearer 与 github_pat_
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcDEF1234567890"
+    rb, vb, hb = redact_text(f"Authorization: Bearer {jwt}")
+    assert hb == 1 and rb == "Authorization: Bearer [[PII_SECRET_1]]"
+    assert restore_text(rb, vb) == f"Authorization: Bearer {jwt}"
+
+    gh_pat = "github_pat_11ABCDEF0_1234567890abcdef1234567890abcdef12"
+    rg, _, hg = redact_text(gh_pat)
+    assert hg == 1 and rg == "[[PII_SECRET_1]]"
+
+    # 4. 全角数字脱敏还原与阿拉伯-印地数字拒绝
+    for fw in ("１３８００１３８０００", "1３８００１３８０００", "＋８６ １３８００１３８０００"):
+        rfw, vfw, hfw = redact_text(fw)
+        assert hfw == 1 and rfw == "[[PII_PHONE_1]]"
+        assert restore_text(rfw, vfw) == fw
+    fw_id = "１１０１０１１９９００１０１１０８５"
+    rid, vid, hid = redact_text(fw_id)
+    assert hid == 1 and rid == "[[PII_ID_1]]" and restore_text(rid, vid) == fw_id
+    fw_card = "６２２２０２１２３４５６７８９４"
+    rcard, vcard, hcard = redact_text(fw_card)
+    assert hcard == 1 and rcard == "[[PII_CARD_1]]" and restore_text(rcard, vcard) == fw_card
+    # 阿拉伯-印地数字不得命中
+    assert redact_text("٦٢٢٢٠٢١٢٣٤٥٦٧٨٩٤")[2] == 0
+
+    # 5. 手机号 4-3-4 与邮箱边界
+    assert redact_text("1380-013-8000")[0] == "[[PII_PHONE_1]]"
+    assert redact_text("13800138000@qq.com")[0] == "13800138000@qq.com"
+    cfg_email = dict(DEFAULT_PRIVACY_CONFIG, mask_email=True)
+    re_dot, ve_dot, he_dot = redact_text("my email is a@b.com.", config=cfg_email)
+    assert he_dot == 1 and re_dot == "my email is [[PII_EMAIL_1]]."
+    assert restore_text(re_dot, ve_dot) == "my email is a@b.com."
+
+    # 6. _to_bool 处理 float("nan")
+    assert _to_bool(float("nan"), False) is False
+    assert _to_bool(float("nan"), True) is True
+
+
+def test_transport_r2_self_wxid_clipboard_hdrop_and_shard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. 空或纯空白 self_wxid 必须在调 GUI 之前中止
+    gui_calls = 0
+
+    class _CountingGUI:
+        def is_alive(self) -> bool:
+            return True
+
+        def send_msg(self, text: str, who: str, verify: bool = False) -> _FakeResp:
+            nonlocal gui_calls
+            gui_calls += 1
+            return _FakeResp(True)
+
+        def send_image(self, path: str, who: str, verify: bool = False) -> _FakeResp:
+            nonlocal gui_calls
+            gui_calls += 1
+            return _FakeResp(True)
+
+    db_empty = _FakeDB(self_username="")
+    t_empty = _make_transport(db_empty, _CountingGUI(), self_wxid="   ")
+    img = tmp_path / "pic.png"
+    img.write_bytes(b"img")
+    ok_t, msg_t = t_empty.send_text("wxid_her", "林夏", "嗨")
+    ok_i, msg_i = t_empty.send_image("wxid_her", "林夏", img)
+    assert ok_t is False and "无法确定己方 wxid" in msg_t
+    assert ok_i is False and "无法确定己方 wxid" in msg_i
+    assert gui_calls == 0
+
+    t_strip = _make_transport(_FakeDB(self_username="wxid_me"), gui=None, self_wxid="  wxid_me  ")
+    assert t_strip._resolve_self_wxid() == "wxid_me"
+
+    # 2. open_chat 失败残留 display_label 时应能恢复原剪贴板（发文字与发图）
+    cb = _FakeWin32Clipboard(initial={CF_UNICODETEXT: "用户原有"}, seq=20)
+    monkeypatch.setattr(transport_mod, "_load_win32clipboard", lambda: cb)
+
+    class _OpenChatFailGUI:
+        def is_alive(self) -> bool:
+            return True
+
+        def send_msg(self, text: str, who: str, verify: bool = False) -> _FakeResp:
+            cb.store[CF_UNICODETEXT] = who
+            cb.seq += 1
+            return _FakeResp(False, "找不到联系人")
+
+        def send_image(self, path: str, who: str, verify: bool = False) -> _FakeResp:
+            cb.store[CF_UNICODETEXT] = who
+            cb.seq += 1
+            return _FakeResp(False, "找不到联系人")
+
+    t_cb = _make_transport(_FakeDB(self_username="wxid_me"), _OpenChatFailGUI(), self_wxid="wxid_me")
+    assert t_cb.send_text("wxid_her", "林夏", "今晚吃什么")[0] is False
+    assert cb.store[CF_UNICODETEXT] == "用户原有"
+    assert t_cb.send_image("wxid_her", "林夏", img)[0] is False
+    assert cb.store[CF_UNICODETEXT] == "用户原有"
+
+    # 3. CRLF 归一化匹配
+    cb_crlf = _FakeWin32Clipboard(initial={CF_UNICODETEXT: "原内容"}, seq=30)
+    snap_crlf = _ClipboardSnapshot(win32clipboard_mod=cb_crlf)
+    assert snap_crlf.save() is True
+    cb_crlf.store[CF_UNICODETEXT] = "第一行\r\n第二行"
+    cb_crlf.seq = 31
+    assert snap_crlf.restore(expected_written_text="第一行\n第二行") is True
+    assert cb_crlf.store[CF_UNICODETEXT] == "原内容"
+
+    # 4. pyperclip 发图场景（仅 expected_written_files）不得覆写用户新复制文本
+    pp = _FakePyperclip(initial="old")
+    snap_pp = _ClipboardSnapshot(win32clipboard_mod=None, pyperclip_mod=pp)
+    monkeypatch.setattr(transport_mod, "_load_win32clipboard", lambda: None)
+    assert snap_pp.save() is True
+    pp.value = "用户发图期间新复制的密码"
+    assert snap_pp.restore(expected_written_files=[str(img)]) is False
+    assert pp.value == "用户发图期间新复制的密码"
+    # 带 display_label 候选时，仅在匹配 display_label 才恢复
+    assert snap_pp.restore(expected_written_files=[str(img)], expected_written_texts=("林夏",)) is False
+    assert pp.value == "用户发图期间新复制的密码"
+    pp.value = "林夏"
+    assert snap_pp.restore(expected_written_files=[str(img)], expected_written_texts=("林夏",)) is True
+    assert pp.value == "old"
+
+    # 5. _pack_hdrop_bytes([]) 仅追加 2 字节尾零；save() 支持 memoryview
+    empty_hdrop = _pack_hdrop_bytes([])
+    assert len(empty_hdrop) == 22 and empty_hdrop[20:] == b"\x00\x00"
+    cb_mv = _FakeWin32Clipboard(initial={CF_DIB: memoryview(b"abc123")}, seq=1)
+    snap_mv = _ClipboardSnapshot(win32clipboard_mod=cb_mv)
+    assert snap_mv.save() is True
+    assert dict(snap_mv._entries)[CF_DIB] == b"abc123"
+
+    # 6. shard 纳入 ident，避免跨分片同 (sort_seq, local_id) 误判为旧消息
+    db_shard = _FakeDB(
+        rows=[
+            {"sort_seq": 50, "local_id": 1, "shard": "msg_0", "sender_username": "wxid_me", "content": "你好", "type": "文本"},
+        ],
+        self_username="wxid_me",
+    )
+    t_sh = _make_transport(db_shard, gui=None, self_wxid="wxid_me")
+    wm = t_sh._session_watermark("wxid_her")
+    assert t_sh._verify_landed("wxid_her", "你好", wm, timeout=0.05) is False
+    db_shard.rows.append(
+        {"sort_seq": 50, "local_id": 1, "shard": "msg_1", "sender_username": "wxid_me", "content": "你好", "type": "文本"}
+    )
+    assert t_sh._verify_landed("wxid_her", "你好", wm, timeout=0.05) is True
+
+
+def test_media_adapters_r2_hardening(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # 1. 异常文本包含 API Key 时必须脱敏并切断异常链
+    secret = "sk-SUPERSECRET-987654321"
+    leaking_asr = types.SimpleNamespace(
+        audio=types.SimpleNamespace(
+            transcriptions=types.SimpleNamespace(
+                create=lambda **kw: (_ for _ in ()).throw(RuntimeError(f"401 for {secret}"))
+            )
+        )
+    )
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"RIFFdemo")
+    asr = OpenAIWhisperTranscriber(api_key=f"  {secret}  ", client=leaking_asr)
+    with pytest.raises(RuntimeError) as exc_asr:
+        asr.transcribe(wav)
+    assert secret not in str(exc_asr.value) and "***" in str(exc_asr.value)
+    assert exc_asr.value.__cause__ is None
+
+    leaking_vlm = types.SimpleNamespace(
+        chat=types.SimpleNamespace(
+            completions=types.SimpleNamespace(
+                create=lambda **kw: (_ for _ in ()).throw(RuntimeError(f"401 for {secret}"))
+            )
+        )
+    )
+    png = tmp_path / "a.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+    vlm = OpenAIVisionDescriber(api_key=secret, client=leaking_vlm)
+    with pytest.raises(RuntimeError) as exc_vlm:
+        vlm.describe(png)
+    assert secret not in str(exc_vlm.value) and "***" in str(exc_vlm.value)
+    assert exc_vlm.value.__cause__ is None
+
+    # 2. 纯空白 api_key 报错；_get_client 传 max_retries=0 与 strip 后的 key
+    with pytest.raises(ValueError):
+        OpenAIWhisperTranscriber(api_key="   ")._get_client()
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kw: Any) -> None:
+            captured_kwargs.update(kw)
+
+    fake_mod = types.ModuleType("openai")
+    fake_mod.OpenAI = _FakeOpenAI  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_mod)
+    OpenAIWhisperTranscriber(api_key="  sk-trimmed-key  ", timeout=5.0)._get_client()
+    assert captured_kwargs["api_key"] == "sk-trimmed-key"
+    assert captured_kwargs["max_retries"] == 0
+
+    # 3. Linux 下拒绝不可执行与 .exe 的 WECHATAUTO_SILKDEC
+    monkeypatch.setattr("twin.media_adapters.sys.platform", "linux")
+    monkeypatch.setattr("twin.media_adapters.shutil.which", lambda name: None)
+    non_exec = tmp_path / "silkdec_noexec"
+    non_exec.write_bytes(b"bin")
+    non_exec.chmod(0o644)
+    monkeypatch.setenv("WECHATAUTO_SILKDEC", str(non_exec))
+    assert find_silkdec_binary() is None
+
+    exe_bin = tmp_path / "silkdec.exe"
+    exe_bin.write_bytes(b"MZ")
+    exe_bin.chmod(0o755)
+    monkeypatch.setenv("WECHATAUTO_SILKDEC", str(exe_bin))
+    assert find_silkdec_binary() is None
+
+    # 4. 魔数不匹配的伪造扩展名必须拒绝
+    fake_png = tmp_path / "fake.png"
+    fake_png.write_bytes(b"<html>not an image</html>")
+    assert _detect_image_mime(fake_png, fake_png.read_bytes()) == ""
+    assert vlm.describe(fake_png) is None
+
+    # 5. 状态开关复用布尔解析（"false"/"0" -> False）
+    st = get_media_adapters_status({"media_enrich": {"voice_asr_enabled": "false", "image_vlm_enabled": "0"}})
+    assert st["voice_asr_enabled"] is False and st["image_vlm_enabled"] is False
+
+
+def test_models_r2_hardening() -> None:
+    # 1. is_valid_iso_date 不自动 strip，拒绝尾部换行
+    assert is_valid_iso_date("2026-01-01\n") is False
+    assert is_valid_iso_date("2026-01-01\r\n") is False
+    assert is_valid_iso_date("  2026-01-01  ") is False
+    assert normalize_iso_date("  2026-01-01  ") == "2026-01-01"
+
+    # 2. generate_open_loop_id 安全处理非法/负数/非有限/超大时间戳
+    for bad_ts in (-1.0, float("inf"), float("nan"), "abc", 1e300):
+        lid = generate_open_loop_id(bad_ts)
+        assert lid.startswith("lp_") and "-" not in lid.split("_")[1]
+
+    # 3. 非 Mapping 与脏数字安全兜底
+    pb = PendingBatch.from_dict(None)
+    assert pb.wxid == "" and pb.first_at == 0.0 and pb.max_seq == 0
+    pb_dirty = PendingBatch.from_dict(
+        {"wxid": "u1", "first_at": "bad", "due_at": float("nan"), "max_seq": True}
+    )
+    assert pb_dirty.first_at == 0.0 and pb_dirty.due_at == 0.0 and pb_dirty.max_seq == 0
+
+    dr_none = DraftRecord.from_dict(None)
+    assert dr_none.wxid == ""
+    dr_false_str = DraftRecord.from_dict({"wxid": "u1", "is_proactive": "false", "latency_ms": "slow"})
+    assert dr_false_str.is_proactive is False and dr_false_str.latency_ms == 0
+    # kind="proactive" 显式 is_proactive=False 往返一致
+    dr_exp = DraftRecord(wxid="u1", kind="proactive", is_proactive=False)
+    assert DraftRecord.from_dict(dr_exp.to_dict()).is_proactive is False
+
+    ol_none = OpenLoop.from_dict(None)
+    assert ol_none.event == ""
+    ol_dirty = OpenLoop.from_dict({"event": 123, "done": "false", "created_at": -5.0, "updated_at": float("inf")})
+    assert ol_dirty.event == "123"
+    assert ol_dirty.done is False and ol_dirty.status == "open"
+    assert ol_dirty.created_at > 0 and ol_dirty.updated_at > 0
+    assert "-" not in ol_dirty.id.split("_")[1]
+
+    # 4. to_dict 使用 deepcopy，外部改动不污染原 DTO
+    pb_nested = PendingBatch.from_dict({"wxid": "u1", "label": "A", "first_at": 1.0, "due_at": 2.0, "messages": [{"meta": {"a": 1}}]})
+    d = pb_nested.to_dict()
+    d["messages"][0]["meta"]["a"] = 999
+    assert pb_nested.messages[0]["meta"]["a"] == 1
+

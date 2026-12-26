@@ -1,10 +1,10 @@
 """微信消息统一清洗与富媒体 XML 安全解析器（问题 #15/#24）。
 
 统一替代此前分散在 engine.py 与 advisor.py 的重复清洗逻辑，支持：
-- 撤回消息 ``<revokemsg>`` 与系统撤回提示识别；
-- 引用回复 ``<refermsg>``（及常见纯文本引用格式）；
+- 撤回消息 ``<revokemsg>`` 与系统撤回提示识别（与 ``parse_rich_message`` 严格一致）；
+- 引用回复 ``<refermsg>``（及无 ReDoS 风险的常见纯文本引用格式）；
 - 链接 / 文件 / 合并转发 / 小程序 / 位置 / 音视频通话 / 转账红包摘要提取；
-- 安全防线：最大 64KB XML 解析上限 + 拒绝 ``<!DOCTYPE`` / ``<!ENTITY`` 防实体扩展攻击。
+- 安全防线：最大 64KB UTF-8 XML 上限、孤立代理项安全降级、剥离 CDATA 后拦截 ``<!DOCTYPE`` / ``<!ENTITY``。
 """
 from __future__ import annotations
 
@@ -14,13 +14,46 @@ from typing import Any
 
 # XML 安全解析上限（64KB UTF-8 字节）
 MAX_XML_BYTES = 64 * 1024
+# 纯文本引用前缀最大探测长度（避免超长文本无谓扫描）
+_PLAIN_QUOTE_PROBE_LIMIT = 512
+
+# 微信已知富媒体根标签集合（本地名小写）
+_KNOWN_WX_ROOT_TAGS: frozenset[str] = frozenset(
+    {
+        "msg",
+        "sysmsg",
+        "appmsg",
+        "voipmsg",
+        "location",
+        "emoji",
+        "img",
+        "videomsg",
+        "voicemsg",
+        "revokemsg",
+    }
+)
 
 _DANGEROUS_XML_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
-_PLAIN_QUOTE_RE = re.compile(r"^引用\s*(.+?)\s*的消息\s*[:：]\s*(.+?)(?:\r?\n+(.*))?$", re.DOTALL)
-_WX_SEPARATOR_QUOTE_RE = re.compile(r"^「([^：:\n]{1,40})[：:]\s*(.+?)」\s*\n\s*(?:-\s*){6,}\n(.*)$", re.DOTALL)
-_XML_LIKE_PREFIX_RE = re.compile(r"^(?:<\?xml\b|<msg\b|<appmsg\b|<revokemsg\b|<voipmsg\b|<location\b)", re.IGNORECASE)
-_XML_MEDIA_HINT_RE = re.compile(r"<(?:img|emoji|videomsg|voicemsg|revokemsg|appmsg|voipmsg|location)\b", re.IGNORECASE)
-_SENDER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_@.-]+:\s*\n")
+# 锚定起始标签探测（支持可选命名空间前缀与 DOCTYPE 声明，拒绝正文中间模糊子串命中）
+_XML_ROOT_START_RE = re.compile(
+    r"^(?:<\?xml\b|<!DOCTYPE\b|<!\[CDATA\[|<(?:[A-Za-z0-9_.-]+:)?(?:msg|sysmsg|appmsg|voipmsg|location|emoji|img|videomsg|voicemsg|revokemsg)(?=[\s>/]))",
+    re.IGNORECASE,
+)
+# 分隔线引用：无重叠字符类避免回溯，允许空回复
+_WX_SEPARATOR_QUOTE_RE = re.compile(
+    r"^「([^：:\r\n]{1,40})[：:][ \t]*([^」]{1,200})」[ \t]*\r?\n[ \t]*(?:-[ \t]*){6,}\r?\n(.*)$",
+    re.DOTALL,
+)
+_SENDER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_@.-]+:[ \t]*\r?\n")
+# 严格系统撤回句式（msg_type 非系统消息/撤回时避免日常问句或“我已撤回”误判）
+_STRICT_SYSTEM_REVOKE_RE = re.compile(
+    r"^(?:"
+    r"(?:你|对方)撤回了一条消息"
+    r"|“[^”\r\n]{1,30}”撤回了一条消息"
+    r'|\"[^\"\r\n]{1,30}\"撤回了一条消息'
+    r"|\[(?:你|对方|[^\]\r\n]{1,30})撤回了一条消息\]"
+    r")$"
+)
 
 _APPMSG_TYPE_LABELS: dict[str, str] = {
     "5": "链接",
@@ -31,6 +64,25 @@ _APPMSG_TYPE_LABELS: dict[str, str] = {
     "2000": "转账",
     "2001": "红包",
 }
+_APPMSG_KIND_MAP: dict[str, str] = {
+    "5": "link",
+    "6": "file",
+    "19": "forward",
+    "33": "miniprogram",
+    "36": "miniprogram",
+    "2000": "transfer",
+    "2001": "redpacket",
+}
+
+
+def _coerce_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
 
 
 def _short(text: str, limit: int = 40) -> str:
@@ -38,35 +90,117 @@ def _short(text: str, limit: int = 40) -> str:
     return s if len(s) <= limit else s[:limit] + "…"
 
 
-def _looks_like_xml(text: str) -> bool:
-    return bool(_XML_LIKE_PREFIX_RE.match(text) or _XML_MEDIA_HINT_RE.search(text))
+def _local_tag(tag: str) -> str:
+    """剥离 XML 命名空间/前缀并转小写，确保大小写不敏感匹配。"""
+    t = tag or ""
+    if "}" in t:
+        t = t.rsplit("}", 1)[1]
+    elif ":" in t:
+        t = t.rsplit(":", 1)[1]
+    return t.lower()
 
 
-def _strip_optional_sender_prefix(text: str) -> str:
+def _strip_cdata_sections(raw: str) -> str:
+    """线性剥离合法 ``<![CDATA[...]]>`` 段，避免误拦 CDATA 内的字面量文本。
+
+    未闭合的 ``<![CDATA[`` 原样保留，防止攻击者借此绕过真实 DTD/ENTITY 检查。
+    """
+    if "<![CDATA[" not in raw:
+        return raw
+    parts: list[str] = []
+    pos = 0
+    while True:
+        start = raw.find("<![CDATA[", pos)
+        if start == -1:
+            parts.append(raw[pos:])
+            break
+        end = raw.find("]]>", start + 9)
+        if end == -1:
+            parts.append(raw[pos:])
+            break
+        parts.append(raw[pos:start])
+        pos = end + 3
+    return "".join(parts)
+
+
+def _is_xml_candidate(text: str) -> bool:
+    return bool(_XML_ROOT_START_RE.match(text))
+
+
+def _strip_optional_sender_prefix(text: str, *, allow_xml_strip: bool = True) -> str:
+    if not allow_xml_strip:
+        return text
     m = _SENDER_PREFIX_RE.match(text)
-    if m and _looks_like_xml(text[m.end() :]):
-        return text[m.end() :].strip()
+    if m:
+        rest = text[m.end() :].lstrip()
+        if _is_xml_candidate(rest):
+            return rest
     return text
 
 
 def _safe_parse_xml(raw: str) -> tuple[ET.Element | None, str]:
-    """安全解析 XML 片段；超 64KB 或含 DOCTYPE/ENTITY 时直接拒绝。"""
-    if len(raw.encode("utf-8", errors="ignore")) > MAX_XML_BYTES:
+    """安全解析 XML 片段；超 64KB、含孤立代理项或 CDATA 外含 DOCTYPE/ENTITY 时直接拒绝。"""
+    try:
+        encoded_len = len(raw.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None, "invalid_xml"
+    if encoded_len > MAX_XML_BYTES:
         return None, "oversized"
-    if _DANGEROUS_XML_RE.search(raw):
+    if _DANGEROUS_XML_RE.search(_strip_cdata_sections(raw)):
         return None, "blocked_xml"
     try:
         root = ET.fromstring(raw)
-    except ET.ParseError:
+    except (ET.ParseError, UnicodeEncodeError):
         return None, "invalid_xml"
     return root, "ok"
 
 
-def _find_text(elem: ET.Element, path: str) -> str:
-    node = elem.find(path)
+def _find_child(elem: ET.Element, target: str) -> ET.Element | None:
+    tgt = target.lower()
+    for child in elem:
+        if _local_tag(child.tag) == tgt:
+            return child
+    return None
+
+
+def _find_descendant(elem: ET.Element, target: str, *, include_self: bool = True) -> ET.Element | None:
+    tgt = target.lower()
+    for node in elem.iter():
+        if not include_self and node is elem:
+            continue
+        if _local_tag(node.tag) == tgt:
+            return node
+    return None
+
+
+def _find_text(elem: ET.Element, name: str, *, deep: bool = True) -> str:
+    node = _find_descendant(elem, name) if deep else _find_child(elem, name)
     if node is None or node.text is None:
         return ""
     return node.text.strip()
+
+
+def _parse_plain_quote(text: str) -> tuple[str, str, str] | None:
+    """线性时间解析「引用 XXX 的消息: ...」纯文本引用，彻底规避正则回溯 ReDoS。"""
+    if not text.startswith("引用"):
+        return None
+    head = text[:_PLAIN_QUOTE_PROBE_LIMIT]
+    nl_idx = head.find("\n")
+    first_line = (head[:nl_idx] if nl_idx != -1 else head).rstrip("\r")
+    marker_idx = first_line.find("的消息")
+    if marker_idx == -1:
+        return None
+    sender_raw = first_line[2:marker_idx].strip()
+    if not sender_raw or len(sender_raw) > 60:
+        return None
+    after = first_line[marker_idx + 3 :].lstrip(" \t")
+    if not after or after[0] not in (":", "："):
+        return None
+    quoted_raw = after[1:].strip(" \t\r")
+    if not quoted_raw:
+        return None
+    reply_raw = text[nl_idx + 1 :].strip() if nl_idx != -1 else ""
+    return _short(sender_raw, 20), _short(quoted_raw, 40), reply_raw
 
 
 def _base_result(kind: str, summary: str, *, text: str = "", msg_type: str = "") -> dict[str, Any]:
@@ -84,137 +218,209 @@ def _base_result(kind: str, summary: str, *, text: str = "", msg_type: str = "")
     }
 
 
-def is_revoked_message(content: str, msg_type: str = "") -> bool:
-    """判断消息是否为撤回提示（支持 <revokemsg> XML 与系统消息撤回文本）。"""
-    s = (content or "").strip()
-    mt = (msg_type or "").strip()
-    if "<revokemsg" in s.lower():
-        return True
-    return bool(("撤回了一条消息" in s or "已撤回" in s) and (mt in ("系统消息", "撤回", "") or s.startswith("[")))
+def _extract_location_desc(loc: ET.Element) -> str:
+    attrs = {str(k).lower(): str(v).strip() for k, v in loc.attrib.items() if v is not None}
+    return _short(attrs.get("poiname") or attrs.get("label") or (loc.text or "").strip(), 60)
+
+
+def _is_plain_text_revoked(text: str, msg_type: str) -> bool:
+    s = text.strip()
+    if not s:
+        return False
+    if msg_type in ("系统消息", "撤回"):
+        return "撤回了一条消息" in s or "已撤回" in s
+    if msg_type.lower() in ("文本", "text"):
+        return False
+    return bool(_STRICT_SYSTEM_REVOKE_RE.match(s))
+
+
+def _parse_plain_text(candidate: str, candidate_stripped: str, mt: str) -> dict[str, Any]:
+    if _is_plain_text_revoked(candidate_stripped, mt):
+        summary = candidate_stripped if candidate_stripped.startswith("[") else f"[{candidate_stripped}]"
+        return _base_result("revoked", summary, text=candidate_stripped, msg_type=mt)
+
+    pq = _parse_plain_quote(candidate_stripped)
+    if pq is not None:
+        sender, quoted, reply = pq
+        summary = f"[引用 {sender}「{quoted}」] {reply}".strip()
+        res = _base_result("quote", summary, text=reply, msg_type=mt)
+        res["ref_sender"] = sender
+        res["ref_content"] = quoted
+        return res
+
+    # 分隔线引用保留尾部换行，避免 .strip() 抹掉空回复的分隔换行
+    wm = _WX_SEPARATOR_QUOTE_RE.match(candidate)
+    if wm:
+        sender = _short(wm.group(1), 20)
+        quoted = _short(wm.group(2), 40)
+        reply = (wm.group(3) or "").strip()
+        summary = f"[引用 {sender}「{quoted}」] {reply}".strip()
+        res = _base_result("quote", summary, text=reply, msg_type=mt)
+        res["ref_sender"] = sender
+        res["ref_content"] = quoted
+        return res
+
+    return _base_result("text", candidate_stripped, text=candidate_stripped, msg_type=mt)
+
+
+def is_revoked_message(content: Any, msg_type: Any = "") -> bool:
+    """判断消息是否为撤回提示（直接复用 ``parse_rich_message`` 结果，消除分歧）。"""
+    return bool(parse_rich_message(content, msg_type=msg_type)["revoked"])
 
 
 def _clean_ref_snippet(raw_ref: str, ref_type: str = "") -> str:
-    """清洗引用消息的原文（防止嵌套 XML 污染摘要或递归过深）。"""
-    s = _strip_optional_sender_prefix((raw_ref or "").strip())
+    """清洗引用消息的原文（优先按 ref_type 分派，防止标题含 <img> 等标签被误判）。"""
+    s = _strip_optional_sender_prefix(_coerce_str(raw_ref).lstrip("\ufeff").strip())
     if not s:
         return "[非文本消息]"
-    if _looks_like_xml(s):
-        if ref_type == "3" or "<img" in s.lower():
-            return "[图片]"
-        if ref_type == "34" or "<voicemsg" in s.lower():
-            return "[语音]"
-        if ref_type == "43" or "<videomsg" in s.lower():
-            return "[视频]"
-        if ref_type in ("47", "11000") or "<emoji" in s.lower():
-            return "[动画表情]"
+
+    rt = (ref_type or "").strip()
+    if rt == "1":
+        return _short(s, 40)
+    if rt == "3":
+        return "[图片]"
+    if rt == "34":
+        return "[语音]"
+    if rt == "43":
+        return "[视频]"
+    if rt in ("47", "11000"):
+        return "[动画表情]"
+    if rt == "48":
+        if _is_xml_candidate(s):
+            root, status = _safe_parse_xml(s)
+            if status == "ok" and root is not None:
+                loc = _find_descendant(root, "location")
+                if loc is not None:
+                    desc = _extract_location_desc(loc)
+                    return f"[位置] {desc}" if desc else "[位置]"
+        return "[位置]"
+    if rt == "49":
+        if _is_xml_candidate(s):
+            root, status = _safe_parse_xml(s)
+            if status in ("oversized", "blocked_xml"):
+                return "[富媒体]"
+            if status == "ok" and root is not None:
+                found_appmsg = _find_descendant(root, "appmsg")
+                appmsg = found_appmsg if found_appmsg is not None else root
+                app_type = _find_text(appmsg, "type", deep=False)
+                title = _find_text(appmsg, "title", deep=False) or _find_text(appmsg, "title")
+                if app_type == "2000":
+                    detail = _find_text(appmsg, "des") or title
+                    return f"[转账] {_short(detail, 36)}" if detail else "[转账]"
+                if app_type == "2001":
+                    detail = _find_text(appmsg, "sendertitle") or title
+                    return f"[红包] {_short(detail, 36)}" if detail else "[红包]"
+                if title:
+                    return _short(title, 40)
+                if app_type in _APPMSG_TYPE_LABELS:
+                    return f"[{_APPMSG_TYPE_LABELS[app_type]}]"
+                return "[链接]"
+        return _short(s, 40)
+
+    # 未提供或未知 ref_type 时，仅对完整合法的微信 XML 按结构摘要
+    if _is_xml_candidate(s):
         root, status = _safe_parse_xml(s)
-        if status == "ok" and root is not None:
-            title = _find_text(root, ".//title")
-            if title:
-                return _short(title, 40)
+        if status in ("oversized", "blocked_xml"):
+            return "[富媒体]"
+        if status == "ok" and root is not None and _local_tag(root.tag) in _KNOWN_WX_ROOT_TAGS:
+            if _find_descendant(root, "revokemsg") is not None:
+                return "[撤回的消息]"
+            appmsg_node = _find_descendant(root, "appmsg")
+            if appmsg_node is not None:
+                app_type = _find_text(appmsg_node, "type", deep=False)
+                title = _find_text(appmsg_node, "title", deep=False)
+                if title:
+                    return _short(title, 40)
+                if app_type in _APPMSG_TYPE_LABELS:
+                    return f"[{_APPMSG_TYPE_LABELS[app_type]}]"
+                return "[富媒体]"
+            loc = _find_descendant(root, "location")
+            if loc is not None:
+                desc = _extract_location_desc(loc)
+                return f"[位置] {desc}" if desc else "[位置]"
+            if _find_descendant(root, "img") is not None:
+                return "[图片]"
+            if _find_descendant(root, "voicemsg") is not None:
+                return "[语音]"
+            if _find_descendant(root, "videomsg") is not None:
+                return "[视频]"
+            if _find_descendant(root, "emoji") is not None:
+                return "[动画表情]"
+            return "[富媒体]"
+    if _DANGEROUS_XML_RE.search(_strip_cdata_sections(s)):
         return "[富媒体]"
     return _short(s, 40)
 
 
-def parse_rich_message(content: str, msg_type: str = "") -> dict[str, Any]:
+def _xml_invalid_fallback(candidate: str, mt: str, fallback_label: str) -> dict[str, Any]:
+    low = candidate.lower()
+    if "<revokemsg" in low:
+        return _base_result("revoked", "[对方撤回了一条消息]", msg_type=mt)
+    if "<img" in low:
+        return _base_result("image", "[图片]", msg_type=mt)
+    if "<emoji" in low:
+        return _base_result("emoji", "[动画表情]", msg_type=mt)
+    if "<videomsg" in low:
+        return _base_result("video", "[视频]", msg_type=mt)
+    if "<voicemsg" in low:
+        return _base_result("voice", "[语音]", msg_type=mt)
+    return _base_result("xml_fallback", f"[{fallback_label}]", msg_type=mt)
+
+
+def parse_rich_message(content: Any, msg_type: Any = "") -> dict[str, Any]:
     """解析微信消息文本或 XML 为结构化摘要字典。"""
-    raw = (content or "").strip()
-    mt = (msg_type or "").strip()
+    raw_full = _coerce_str(content).lstrip("\ufeff")
+    raw_stripped = raw_full.strip()
+    mt = _coerce_str(msg_type).strip()
+    mt_low = mt.lower()
+    is_explicit_text = mt_low in ("文本", "text")
     fallback_label = mt or "富媒体"
 
-    if not raw:
-        summary = f"[{mt}]" if mt and mt != "文本" else ""
+    if not raw_stripped:
+        summary = f"[{mt}]" if mt and not is_explicit_text else ""
         return _base_result("empty", summary, msg_type=mt)
 
-    candidate = _strip_optional_sender_prefix(raw)
+    # 保留尾部换行以兼容空回复分隔线引用
+    leading_trimmed = raw_full.lstrip()
+    candidate = _strip_optional_sender_prefix(leading_trimmed, allow_xml_strip=not is_explicit_text)
+    candidate_stripped = candidate.strip()
 
-    # 非 XML 的纯文本消息（含常见撤回提示与纯文本引用）
-    if not _looks_like_xml(candidate):
-        if is_revoked_message(candidate, mt):
-            summary = candidate if candidate.startswith("[") else f"[{candidate}]"
-            return _base_result("revoked", summary, text=candidate, msg_type=mt)
-        qm = _PLAIN_QUOTE_RE.match(candidate)
-        if qm:
-            sender = _short(qm.group(1), 20)
-            quoted = _short(qm.group(2), 40)
-            reply = (qm.group(3) or "").strip()
-            summary = f"[引用 {sender}「{quoted}」] {reply}".strip()
-            res = _base_result("quote", summary, text=reply, msg_type=mt)
-            res["ref_sender"] = sender
-            res["ref_content"] = quoted
-            return res
-        wm = _WX_SEPARATOR_QUOTE_RE.match(candidate)
-        if wm:
-            sender = _short(wm.group(1), 20)
-            quoted = _short(wm.group(2), 40)
-            reply = (wm.group(3) or "").strip()
-            summary = f"[引用 {sender}「{quoted}」] {reply}".strip()
-            res = _base_result("quote", summary, text=reply, msg_type=mt)
-            res["ref_sender"] = sender
-            res["ref_content"] = quoted
-            return res
-        return _base_result("text", candidate, text=candidate, msg_type=mt)
+    # 显式文本消息绝不走 XML 富媒体启发式或标签吞没兜底
+    if is_explicit_text or not _is_xml_candidate(candidate_stripped):
+        return _parse_plain_text(candidate, candidate_stripped, mt)
 
     # XML 安全校验与解析
-    root, status = _safe_parse_xml(candidate)
+    root, status = _safe_parse_xml(candidate_stripped)
     if status in ("oversized", "blocked_xml"):
         return _base_result(status, f"[{fallback_label}]", msg_type=mt)
 
-    # XML 解析失败时做温和标签识别回退
-    if root is None:
-        low = candidate.lower()
-        if "<revokemsg" in low:
-            return _base_result("revoked", "[对方撤回了一条消息]", msg_type=mt)
-        if "<img" in low:
-            return _base_result("image", "[图片]", msg_type=mt)
-        if "<emoji" in low:
-            return _base_result("emoji", "[动画表情]", msg_type=mt)
-        if "<videomsg" in low:
-            return _base_result("video", "[视频]", msg_type=mt)
-        if "<voicemsg" in low:
-            return _base_result("voice", "[语音]", msg_type=mt)
-        return _base_result("xml_fallback", f"[{fallback_label}]", msg_type=mt)
-
-    root_tag = root.tag.lower()
+    if root is None or _local_tag(root.tag) not in _KNOWN_WX_ROOT_TAGS:
+        # msg_type 为空时，仅整体为合法微信 schema XML 才按富媒体处理，其余完整保留原文
+        if not mt:
+            return _parse_plain_text(candidate, candidate_stripped, mt)
+        return _xml_invalid_fallback(candidate_stripped, mt, fallback_label)
 
     # 1. 撤回消息
-    if root_tag == "revokemsg" or root.find(".//revokemsg") is not None:
-        replace_msg = _find_text(root, ".//replacemsg") or "对方撤回了一条消息"
+    if _find_descendant(root, "revokemsg") is not None:
+        replace_msg = _find_text(root, "replacemsg") or "对方撤回了一条消息"
         replace_msg = _short(replace_msg, 60)
         summary = replace_msg if replace_msg.startswith("[") else f"[{replace_msg}]"
         return _base_result("revoked", summary, text=replace_msg, msg_type=mt)
 
-    # 2. 位置消息
-    loc = root if root_tag == "location" else root.find(".//location")
-    if loc is not None:
-        poiname = (loc.attrib.get("poiname") or "").strip()
-        label = (loc.attrib.get("label") or "").strip()
-        desc = _short(poiname or label, 60)
-        summary = f"[位置] {desc}" if desc else "[位置]"
-        res = _base_result("location", summary, text=desc, msg_type=mt)
-        res["title"] = desc
-        return res
-
-    # 3. 音视频通话
-    if root_tag == "voipmsg" or root.find(".//voipmsg") is not None:
-        voip_txt = _short(_find_text(root, ".//msg") or _find_text(root, ".//des"), 40)
-        summary = f"[音视频通话] {voip_txt}" if voip_txt else "[音视频通话]"
-        return _base_result("call", summary, text=voip_txt, msg_type=mt)
-
-    # 4. appmsg（引用回复、链接、文件、合并转发、小程序、转账、红包）
-    appmsg = root if root_tag == "appmsg" else root.find(".//appmsg")
+    # 2. appmsg 优先于 location（避免引用消息内嵌 <location> 被抢占）
+    appmsg = _find_descendant(root, "appmsg")
     if appmsg is not None:
-        app_type = _find_text(appmsg, "type")
-        title = _short(_find_text(appmsg, "title"), 80)
-        url = _find_text(appmsg, "url")
-        refer = appmsg.find("refermsg")
+        app_type = _find_text(appmsg, "type", deep=False)
+        title = _short(_find_text(appmsg, "title", deep=False), 80)
+        url = _find_text(appmsg, "url", deep=False)
+        refer = _find_child(appmsg, "refermsg")
 
         if app_type == "57" or refer is not None:
-            ref_sender = _short(_find_text(refer, "displayname"), 20) if refer is not None else ""
-            ref_type = _find_text(refer, "type") if refer is not None else ""
-            ref_raw = _find_text(refer, "content") if refer is not None else ""
+            ref_sender = _short(_find_text(refer, "displayname", deep=False), 20) if refer is not None else ""
+            ref_type = _find_text(refer, "type", deep=False) if refer is not None else ""
+            ref_raw = _find_text(refer, "content", deep=False) if refer is not None else ""
             ref_snippet = _clean_ref_snippet(ref_raw, ref_type)
-            who_part = f"{ref_sender}" if ref_sender else "对方"
+            who_part = ref_sender if ref_sender else "对方"
             summary = f"[引用 {who_part}「{ref_snippet}」] {title}".strip()
             res = _base_result("quote", summary, text=title, msg_type=mt)
             res["title"] = title
@@ -224,18 +430,14 @@ def parse_rich_message(content: str, msg_type: str = "") -> dict[str, Any]:
 
         if app_type in _APPMSG_TYPE_LABELS:
             label_cn = _APPMSG_TYPE_LABELS[app_type]
-            summary = f"[{label_cn}] {title}" if title else f"[{label_cn}]"
-            kind_map = {
-                "5": "link",
-                "6": "file",
-                "19": "forward",
-                "33": "miniprogram",
-                "36": "miniprogram",
-                "2000": "transfer",
-                "2001": "redpacket",
-            }
-            res = _base_result(kind_map.get(app_type, "appmsg"), summary, text=title, msg_type=mt)
-            res["title"] = title
+            detail = title
+            if app_type == "2000":
+                detail = _short(_find_text(appmsg, "des") or title, 80)
+            elif app_type == "2001":
+                detail = _short(_find_text(appmsg, "sendertitle") or title, 80)
+            summary = f"[{label_cn}] {detail}" if detail else f"[{label_cn}]"
+            res = _base_result(_APPMSG_KIND_MAP.get(app_type, "appmsg"), summary, text=detail, msg_type=mt)
+            res["title"] = detail
             res["url"] = url
             return res
 
@@ -246,19 +448,34 @@ def parse_rich_message(content: str, msg_type: str = "") -> dict[str, Any]:
             return res
         return _base_result("appmsg", f"[{fallback_label}]", msg_type=mt)
 
+    # 3. 位置消息
+    loc = _find_descendant(root, "location")
+    if loc is not None:
+        desc = _extract_location_desc(loc)
+        summary = f"[位置] {desc}" if desc else "[位置]"
+        res = _base_result("location", summary, text=desc, msg_type=mt)
+        res["title"] = desc
+        return res
+
+    # 4. 音视频通话
+    if _find_descendant(root, "voipmsg") is not None:
+        voip_txt = _short(_find_text(root, "msg") or _find_text(root, "des"), 40)
+        summary = f"[音视频通话] {voip_txt}" if voip_txt else "[音视频通话]"
+        return _base_result("call", summary, text=voip_txt, msg_type=mt)
+
     # 5. 基础媒体 XML（图片 / 表情 / 视频 / 语音）
-    if root.find(".//img") is not None or root_tag == "img":
+    if _find_descendant(root, "img") is not None:
         return _base_result("image", "[图片]", msg_type=mt)
-    if root.find(".//emoji") is not None or root_tag == "emoji":
+    if _find_descendant(root, "emoji") is not None:
         return _base_result("emoji", "[动画表情]", msg_type=mt)
-    if root.find(".//videomsg") is not None or root_tag == "videomsg":
+    if _find_descendant(root, "videomsg") is not None:
         return _base_result("video", "[视频]", msg_type=mt)
-    if root.find(".//voicemsg") is not None or root_tag == "voicemsg":
+    if _find_descendant(root, "voicemsg") is not None:
         return _base_result("voice", "[语音]", msg_type=mt)
 
     return _base_result("xml_fallback", f"[{fallback_label}]", msg_type=mt)
 
 
-def clean_wx_content(content: str, msg_type: str = "") -> str:
+def clean_wx_content(content: Any, msg_type: Any = "") -> str:
     """将微信原始消息正文清洗为可读文本摘要（供 Prompt、分析与界面展示共用）。"""
     return str(parse_rich_message(content, msg_type=msg_type)["summary"])
