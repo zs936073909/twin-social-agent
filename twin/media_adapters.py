@@ -1,0 +1,277 @@
+"""富媒体解析可插拔适配器协议与最小可用实现（问题 #24）。
+
+提供语音（silkdec + ASR）与图片（VLM）的 ``Protocol`` 契约、默认 ``Noop`` 实现、
+OpenAI 兼容接口的按需最小实现，以及只读能力探测函数。
+所有实现均**不会**在初始化时主动发起网络请求，Linux 缺失 ``silkdec`` 时优雅降级。
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+log = logging.getLogger("twin.media_adapters")
+
+DEFAULT_ASR_MAX_BYTES = 25 * 1024 * 1024  # 25MB
+DEFAULT_VLM_MAX_BYTES = 10 * 1024 * 1024  # 10MB
+DEFAULT_ADAPTER_TIMEOUT = 30.0
+
+_BUNDLED_SILKDEC = (
+    Path(__file__).resolve().parent.parent / "vendor" / "wechatauto_fork" / "wechatauto" / "bin" / "silkdec.exe"
+)
+
+_IMAGE_MIME_BY_SUFFIX: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+@runtime_checkable
+class VoiceTranscriber(Protocol):
+    """语音转文字适配器协议。"""
+
+    def transcribe(self, audio_path: Path, *, language: str = "zh") -> str | None:
+        ...
+
+
+@runtime_checkable
+class ImageDescriber(Protocol):
+    """图片视觉描述适配器协议。"""
+
+    def describe(self, image_path: Path, hint: str = "") -> str | None:
+        ...
+
+
+class NoopVoiceTranscriber:
+    """默认空实现：关闭语音转写时直接返回 None。"""
+
+    def transcribe(self, audio_path: Path, *, language: str = "zh") -> str | None:
+        return None
+
+
+class NoopImageDescriber:
+    """默认空实现：关闭图片理解时直接返回 None。"""
+
+    def describe(self, image_path: Path, hint: str = "") -> str | None:
+        return None
+
+
+def find_silkdec_binary(*, allow_non_native: bool = False) -> str | None:
+    """定位可用 SILK 解码器（优先环境变量 WECHATAUTO_SILKDEC）。
+
+    - Windows 端依次查找仓内 ``vendor/wechatauto_fork/wechatauto/bin/silkdec.exe`` 与 ``PATH``。
+    - Linux/macOS 端默认仅返回原生 ``PATH`` 中的 ``silkdec``，缺失时优雅返回 ``None``；
+      传入 ``allow_non_native=True`` 时可额外返回仓内 ``silkdec.exe`` 供状态展示。
+    """
+    env_bin = os.environ.get("WECHATAUTO_SILKDEC")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+
+    if sys.platform == "win32":
+        if _BUNDLED_SILKDEC.is_file():
+            return str(_BUNDLED_SILKDEC)
+        return shutil.which("silkdec") or shutil.which("silkdec.exe")
+
+    native = shutil.which("silkdec")
+    if native:
+        return native
+    if allow_non_native and _BUNDLED_SILKDEC.is_file():
+        return str(_BUNDLED_SILKDEC)
+    return None
+
+
+def _detect_image_mime(image_path: Path, raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return _IMAGE_MIME_BY_SUFFIX.get(image_path.suffix.lower(), "")
+
+
+class OpenAIWhisperTranscriber:
+    """OpenAI 兼容音频转写适配器（初始化不发网络请求，带文件大小与超时保护）。"""
+
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        base_url: str = "",
+        model: str = "whisper-1",
+        timeout: float = DEFAULT_ADAPTER_TIMEOUT,
+        max_bytes: int = DEFAULT_ASR_MAX_BYTES,
+        client: Any = None,
+    ) -> None:
+        self.api_key = api_key
+        self.base_url = base_url
+        self.model = model
+        self.timeout = max(1.0, float(timeout))
+        self.max_bytes = max(1, int(max_bytes))
+        self._client = client
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        if not self.api_key:
+            raise ValueError("未配置 ASR api_key")
+        from openai import OpenAI
+
+        kwargs: dict[str, Any] = {"api_key": self.api_key, "timeout": self.timeout}
+        if self.base_url:
+            kwargs["base_url"] = self.base_url
+        self._client = OpenAI(**kwargs)
+        return self._client
+
+    def transcribe(self, audio_path: Path, *, language: str = "zh") -> str | None:
+        path = Path(audio_path)
+        if not path.is_file():
+            log.debug("音频文件不存在，跳过转写: %s", path)
+            return None
+        size = path.stat().st_size
+        if size <= 0 or size > self.max_bytes:
+            log.warning("音频文件大小超限或为空 (%d B，上限 %d B): %s", size, self.max_bytes, path)
+            return None
+        client = self._get_client()
+        with path.open("rb") as fh:
+            resp = client.audio.transcriptions.create(
+                model=self.model,
+                file=fh,
+                language=language,
+                timeout=self.timeout,
+            )
+        text = getattr(resp, "text", None)
+        if text is None and isinstance(resp, dict):
+            text = resp.get("text")
+        cleaned = str(text or "").strip()
+        return cleaned or None
+
+
+class OpenAIVisionDescriber:
+    """OpenAI 兼容图片视觉描述适配器（初始化不发网络请求，带文件大小/格式与超时保护）。"""
+
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        base_url: str = "",
+        model: str = "gpt-4o-mini",
+        timeout: float = DEFAULT_ADAPTER_TIMEOUT,
+        max_bytes: int = DEFAULT_VLM_MAX_BYTES,
+        client: Any = None,
+    ) -> None:
+        self.api_key = api_key
+        self.base_url = base_url
+        self.model = model
+        self.timeout = max(1.0, float(timeout))
+        self.max_bytes = max(1, int(max_bytes))
+        self._client = client
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        if not self.api_key:
+            raise ValueError("未配置 VLM api_key")
+        from openai import OpenAI
+
+        kwargs: dict[str, Any] = {"api_key": self.api_key, "timeout": self.timeout}
+        if self.base_url:
+            kwargs["base_url"] = self.base_url
+        self._client = OpenAI(**kwargs)
+        return self._client
+
+    def describe(self, image_path: Path, hint: str = "") -> str | None:
+        path = Path(image_path)
+        if not path.is_file():
+            log.debug("图片文件不存在，跳过 VLM 描述: %s", path)
+            return None
+        size = path.stat().st_size
+        if size <= 0 or size > self.max_bytes:
+            log.warning("图片文件大小超限或为空 (%d B，上限 %d B): %s", size, self.max_bytes, path)
+            return None
+        raw = path.read_bytes()
+        mime = _detect_image_mime(path, raw)
+        if not mime:
+            log.warning("不支持的图片格式，跳过 VLM 描述: %s", path)
+            return None
+        data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        prompt = "请用简洁客观的一句话描述这张聊天图片的核心内容（不超过 40 字）。"
+        if hint.strip():
+            prompt = f"{prompt}补充语境：{hint.strip()[:60]}"
+        client = self._get_client()
+        resp = client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            max_tokens=120,
+            timeout=self.timeout,
+        )
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            return None
+        msg = getattr(choices[0], "message", None)
+        content = getattr(msg, "content", None) if msg is not None else None
+        cleaned = str(content or "").strip()
+        return cleaned or None
+
+
+def _cfg_get(cfg: Any, section: str, key: str, default: Any) -> Any:
+    if cfg is None:
+        return default
+    getter = getattr(cfg, "get", None)
+    if callable(getter):
+        try:
+            return getter(section, key, default)
+        except TypeError:
+            sec = getter(section, {})
+            if isinstance(sec, dict):
+                return sec.get(key, default)
+    if isinstance(cfg, dict):
+        sec = cfg.get(section)
+        if isinstance(sec, dict):
+            return sec.get(key, default)
+    return default
+
+
+def get_media_adapters_status(cfg: Any = None) -> dict[str, Any]:
+    """返回富媒体扩展适配器只读状态（不含任何 API Key，供 Panel API 展示）。"""
+    native_silkdec = find_silkdec_binary(allow_non_native=False)
+    bundled_present = _BUNDLED_SILKDEC.is_file()
+    voice_enabled = bool(_cfg_get(cfg, "media_enrich", "voice_asr_enabled", False))
+    image_enabled = bool(_cfg_get(cfg, "media_enrich", "image_vlm_enabled", False))
+    asr_model = str(_cfg_get(cfg, "media_enrich", "asr_model", "whisper-1") or "whisper-1")
+    vlm_model = str(_cfg_get(cfg, "media_enrich", "vlm_model", "gpt-4o-mini") or "gpt-4o-mini")
+    return {
+        "platform": sys.platform,
+        "silkdec_available": bool(native_silkdec),
+        "silkdec_path": native_silkdec,
+        "silkdec_bundled_present": bundled_present,
+        "voice_asr_enabled": voice_enabled,
+        "voice_asr_ready": bool(voice_enabled and native_silkdec),
+        "image_vlm_enabled": image_enabled,
+        "asr_model": asr_model,
+        "vlm_model": vlm_model,
+        "note": (
+            "当前平台可直接调用 SILK 解码器"
+            if native_silkdec
+            else "当前非 Windows 平台无原生 silkdec，仓内保留 Windows silkdec.exe 供实机运行"
+            if bundled_present
+            else "未检测到 silkdec 解码器，语音消息将保留占位摘要"
+        ),
+    }

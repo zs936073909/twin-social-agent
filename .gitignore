@@ -42,3 +42,13 @@ research/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Frontend build deps & tool caches
+frontend/node_modules/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+htmlcov/
+.coverage

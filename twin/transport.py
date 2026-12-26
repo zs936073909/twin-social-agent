@@ -4,13 +4,14 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import sqlite3
+import struct
 import subprocess
 import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
-
-import pyperclip
+from typing import Any
 
 log = logging.getLogger("twin.transport")
 
@@ -20,22 +21,332 @@ WEIXIN_DEFAULT_EXES = [
     r"C:\Program Files (x86)\Tencent\WeChat\WeChat.exe",
 ]
 
+# 剪贴板快照最大总内存（16MB）与 OpenClipboard 最大重试次数
+MAX_CLIPBOARD_SNAPSHOT_BYTES = 16 * 1024 * 1024
+CLIPBOARD_OPEN_RETRIES = 3
+CLIPBOARD_RETRY_DELAY_S = 0.05
+
+# Win32 标准剪贴板格式常量（跨平台可用，避免强依赖 win32con）
+CF_TEXT = 1
+CF_DIB = 8
+CF_UNICODETEXT = 13
+CF_HDROP = 15
+CF_DIBV5 = 17
+_SAFE_STANDARD_FORMATS: frozenset[int] = frozenset(
+    {CF_TEXT, CF_DIB, CF_UNICODETEXT, CF_HDROP, CF_DIBV5}
+)
+_SAFE_REGISTERED_FORMAT_NAMES: tuple[str, ...] = ("HTML Format", "Rich Text Format")
+
+_DB_ERRORS = (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError)
+
 
 class _LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
 
+def _load_pyperclip() -> Any:
+    """延迟导入 pyperclip，避免 Linux 无该依赖或剪贴板后端时模块导入崩溃。"""
+    try:
+        import pyperclip
+    except ImportError:
+        log.debug("未安装 pyperclip，跳过纯文本剪贴板回退")
+        return None
+    return pyperclip
+
+
+def _load_win32clipboard() -> Any:
+    """延迟导入 win32clipboard（仅 Windows 可用）。"""
+    if os.name != "nt":
+        return None
+    try:
+        import win32clipboard
+    except ImportError:
+        log.debug("未安装 win32clipboard，降级使用 pyperclip 纯文本剪贴板备份")
+        return None
+    return win32clipboard
+
+
+def _pack_hdrop_bytes(paths: list[str] | tuple[str, ...]) -> bytes:
+    """将文件路径序列打包为 Win32 CF_HDROP 所需的 DROPFILES 字节流（UTF-16-LE 双零结尾）。"""
+    header = struct.pack("<Illii", 20, 0, 0, 0, 1)
+    body = ("\0".join(paths) + "\0").encode("utf-16-le") + b"\0\0"
+    return header + body
+
+
+def _estimate_clip_size(data: Any) -> int:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return len(data)
+    if isinstance(data, str):
+        return len(data.encode("utf-16-le")) + 2
+    if isinstance(data, (tuple, list)):
+        return 20 + sum(len(str(p).encode("utf-16-le")) + 2 for p in data) + 2
+    return 0
+
+
+def _open_clipboard_with_retry(cb: Any, retries: int = CLIPBOARD_OPEN_RETRIES) -> bool:
+    for attempt in range(max(1, retries)):
+        try:
+            cb.OpenClipboard()
+            return True
+        except Exception as exc:  # noqa: BLE001 - Win32 pywintypes.error 等占用异常需重试
+            log.debug("OpenClipboard 第 %d 次失败: %s", attempt + 1, exc)
+            if attempt + 1 < retries:
+                time.sleep(CLIPBOARD_RETRY_DELAY_S)
+    return False
+
+
+def _close_clipboard_quietly(cb: Any) -> None:
+    try:
+        cb.CloseClipboard()
+    except Exception as exc:  # noqa: BLE001 - 关闭失败不影响上层逻辑
+        log.debug("CloseClipboard 失败: %s", exc)
+
+
+def _get_clip_seq_num(cb: Any) -> int | None:
+    getter = getattr(cb, "GetClipboardSequenceNumber", None)
+    if not callable(getter):
+        return None
+    try:
+        return int(getter())
+    except Exception as exc:  # noqa: BLE001 - 兼容精简 mock/旧驱动
+        log.debug("读取 GetClipboardSequenceNumber 失败: %s", exc)
+        return None
+
+
+def _normalize_file_list(paths: list[str] | tuple[str, ...]) -> list[str]:
+    return sorted(os.path.normcase(os.path.abspath(str(p))) for p in paths)
+
+
+class _ClipboardSnapshot:
+    """跨平台剪贴板快照：Windows 优先备份常见数据格式，否则降级 pyperclip 纯文本。
+
+    安全策略：
+    - 仅备份 ``CF_UNICODETEXT``/``CF_TEXT``/``CF_DIB``/``CF_DIBV5``/``CF_HDROP`` 及
+      ``HTML Format``/``Rich Text Format``，跳过句柄与延时渲染易失效格式。
+    - 限制快照总内存 <= 16MB，超限跳过对应格式并记录告警。
+    - 记录 ``GetClipboardSequenceNumber()``；恢复时若序号变化且不匹配本次发送内容，
+      拒绝覆写以保护用户新复制的数据。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_bytes: int = MAX_CLIPBOARD_SNAPSHOT_BYTES,
+        win32clipboard_mod: Any = None,
+        pyperclip_mod: Any = None,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self._cb_override = win32clipboard_mod
+        self._pp_override = pyperclip_mod
+        self._backend = ""
+        self._saved = False
+        self._seq_num: int | None = None
+        self._entries: list[tuple[int, Any]] = []
+        self._text_backup: str | None = None
+
+    def _resolve_cb(self) -> Any:
+        return self._cb_override if self._cb_override is not None else _load_win32clipboard()
+
+    def _resolve_pp(self) -> Any:
+        return self._pp_override if self._pp_override is not None else _load_pyperclip()
+
+    def _allowed_registered_formats(self, cb: Any) -> dict[int, str]:
+        out: dict[int, str] = {}
+        reg = getattr(cb, "RegisterClipboardFormat", None)
+        if not callable(reg):
+            return out
+        for name in _SAFE_REGISTERED_FORMAT_NAMES:
+            try:
+                fmt_id = int(reg(name))
+                if fmt_id > 0:
+                    out[fmt_id] = name
+            except Exception as exc:  # noqa: BLE001 - 格式注册失败不影响其余格式
+                log.debug("注册剪贴板格式 %s 失败: %s", name, exc)
+        return out
+
+    def save(self) -> bool:
+        """保存当前剪贴板内容快照；失败时仅记录日志并安全返回 False。"""
+        self._backend = ""
+        self._saved = False
+        self._seq_num = None
+        self._entries = []
+        self._text_backup = None
+
+        cb = self._resolve_cb()
+        if cb is not None:
+            if not _open_clipboard_with_retry(cb):
+                log.warning("剪贴板打开失败，跳过 win32 多格式备份")
+                return False
+            try:
+                self._seq_num = _get_clip_seq_num(cb)
+                reg_map = self._allowed_registered_formats(cb)
+                total_bytes = 0
+                fmt = cb.EnumClipboardFormats(0)
+                while fmt:
+                    is_std = fmt in _SAFE_STANDARD_FORMATS
+                    is_reg = fmt in reg_map
+                    if not (is_std or is_reg):
+                        log.debug("跳过非白名单/易失效剪贴板格式: %s", fmt)
+                        fmt = cb.EnumClipboardFormats(fmt)
+                        continue
+                    try:
+                        raw = cb.GetClipboardData(fmt)
+                    except Exception as exc:  # noqa: BLE001 - 延时渲染格式可能抛异常
+                        log.debug("读取剪贴板格式 %s 失败，已跳过: %s", fmt, exc)
+                        fmt = cb.EnumClipboardFormats(fmt)
+                        continue
+
+                    if fmt == CF_HDROP and isinstance(raw, (tuple, list)):
+                        payload: Any = _pack_hdrop_bytes(list(raw))
+                    elif isinstance(raw, (bytes, bytearray, str)):
+                        payload = bytes(raw) if isinstance(raw, bytearray) else raw
+                    else:
+                        log.debug("跳过非数据型剪贴板格式 %s (type=%s)", fmt, type(raw).__name__)
+                        fmt = cb.EnumClipboardFormats(fmt)
+                        continue
+
+                    size = _estimate_clip_size(payload)
+                    if total_bytes + size > self.max_bytes:
+                        log.warning(
+                            "剪贴板快照超过上限 (%d B)，跳过格式 %s（当前格式大小 %d B）",
+                            self.max_bytes,
+                            reg_map.get(fmt, fmt),
+                            size,
+                        )
+                        fmt = cb.EnumClipboardFormats(fmt)
+                        continue
+
+                    total_bytes += size
+                    self._entries.append((fmt, payload))
+                    fmt = cb.EnumClipboardFormats(fmt)
+
+                self._backend = "win32"
+                self._saved = True
+                return True
+            except Exception as exc:  # noqa: BLE001 - 备份失败不得阻断发送
+                log.warning("保存 win32 剪贴板快照异常: %s", exc)
+                self._entries = []
+                return False
+            finally:
+                _close_clipboard_quietly(cb)
+
+        pp = self._resolve_pp()
+        if pp is None:
+            return False
+        try:
+            self._text_backup = pp.paste()
+            self._backend = "pyperclip"
+            self._saved = True
+            return True
+        except Exception as exc:  # noqa: BLE001 - 无剪贴板环境降级
+            log.debug("pyperclip 备份纯文本剪贴板失败: %s", exc)
+            return False
+
+    def _matches_expected_write(
+        self,
+        cb: Any,
+        expected_written_text: str | None,
+        expected_written_files: list[str] | None,
+    ) -> bool:
+        """检查当前剪贴板是否仍等于本次发送刚写入的内容（未发生用户新复制）。"""
+        if expected_written_text is not None:
+            try:
+                cur_text = cb.GetClipboardData(CF_UNICODETEXT)
+                return isinstance(cur_text, str) and cur_text == expected_written_text
+            except Exception as exc:  # noqa: BLE001 - 格式已变更则视为被用户覆盖
+                log.debug("校验预期写入文本失败: %s", exc)
+                return False
+        if expected_written_files:
+            try:
+                cur_files = cb.GetClipboardData(CF_HDROP)
+                if not isinstance(cur_files, (tuple, list)):
+                    return False
+                return _normalize_file_list(list(cur_files)) == _normalize_file_list(expected_written_files)
+            except Exception as exc:  # noqa: BLE001 - 格式已变更则视为被用户覆盖
+                log.debug("校验预期写入文件失败: %s", exc)
+                return False
+        return False
+
+    def restore(
+        self,
+        *,
+        expected_written_text: str | None = None,
+        expected_written_files: list[str] | None = None,
+    ) -> bool:
+        """恢复剪贴板快照；吞掉恢复异常并记录日志，避免覆盖上层发送结果。"""
+        if not self._saved:
+            return False
+
+        if self._backend == "win32":
+            cb = self._resolve_cb()
+            if cb is None:
+                return False
+            if not _open_clipboard_with_retry(cb):
+                log.warning("恢复剪贴板时 OpenClipboard 失败，已放弃恢复")
+                return False
+            try:
+                cur_seq = _get_clip_seq_num(cb)
+                if (
+                    self._seq_num is not None
+                    and cur_seq is not None
+                    and cur_seq != self._seq_num
+                    and not self._matches_expected_write(cb, expected_written_text, expected_written_files)
+                ):
+                    log.info(
+                        "剪贴板序号已变化（%s -> %s）且不匹配本次发送内容，放弃恢复以免覆写用户新复制内容",
+                        self._seq_num,
+                        cur_seq,
+                    )
+                    return False
+                cb.EmptyClipboard()
+                for fmt, payload in self._entries:
+                    try:
+                        cb.SetClipboardData(fmt, payload)
+                    except Exception as exc:  # noqa: BLE001 - 单格式恢复失败继续恢复其余格式
+                        log.warning("恢复剪贴板格式 %s 失败: %s", fmt, exc)
+                return True
+            except Exception as exc:  # noqa: BLE001 - 恢复失败不覆盖发送结果
+                log.warning("恢复 win32 剪贴板快照异常: %s", exc)
+                return False
+            finally:
+                _close_clipboard_quietly(cb)
+
+        if self._backend == "pyperclip" and self._text_backup is not None:
+            pp = self._resolve_pp()
+            if pp is None:
+                return False
+            if expected_written_text is not None:
+                try:
+                    cur_val = pp.paste()
+                    if cur_val != expected_written_text and cur_val != self._text_backup:
+                        log.info("纯文本剪贴板已被外部修改，放弃恢复以免覆写用户新复制内容")
+                        return False
+                except Exception as exc:  # noqa: BLE001 - 读取失败时仍记录并跳过覆盖
+                    log.debug("校验 pyperclip 当前文本失败，跳过恢复: %s", exc)
+                    return False
+            try:
+                pp.copy(self._text_backup)
+                return True
+            except Exception as exc:  # noqa: BLE001 - 恢复失败不覆盖发送结果
+                log.debug("pyperclip 恢复纯文本剪贴板失败: %s", exc)
+                return False
+        return False
+
+
 def get_user_idle_seconds() -> float:
     """检测本机键鼠空闲秒数，避免号主正在打字时分身抢焦点。"""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 999.0
     try:
         lii = _LASTINPUTINFO()
         lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
-            tick = ctypes.windll.kernel32.GetTickCount()
+        if windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            tick = windll.kernel32.GetTickCount()
             elapsed = (tick - lii.dwTime) & 0xFFFFFFFF
             return elapsed / 1000.0
-    except Exception:
-        pass
+    except (AttributeError, OSError, ctypes.ArgumentError, ValueError, TypeError) as exc:
+        log.debug("读取键鼠空闲时间失败: %s", exc)
     return 999.0
 
 
@@ -104,11 +415,16 @@ class WeChatTransport:
             if not force and self._contact_cache and (now - self._contact_cache_ts) < 300:
                 return self._contact_cache
 
+            lazy_pinyin: Any = None
+            pinyin_style: Any = None
             try:
-                from pypinyin import Style, lazy_pinyin
-            except Exception:
-                lazy_pinyin = None
-                Style = None
+                from pypinyin import Style
+                from pypinyin import lazy_pinyin as _lazy_pinyin
+
+                lazy_pinyin = _lazy_pinyin
+                pinyin_style = Style
+            except ImportError:
+                log.debug("未安装 pypinyin，跳过拼音索引生成")
 
             skip_exact = {
                 "filehelper", "weixin", "fmessage", "medianote", "floatbottle",
@@ -124,7 +440,7 @@ class WeChatTransport:
                     if u:
                         ts_val = int(s.get("last_time") or s.get("last_timestamp") or 0)
                         sess_meta[u] = (ts_val, str(s.get("summary") or "")[:36])
-            except Exception as e:
+            except _DB_ERRORS as e:
                 log.warning("读取会话列表失败，继续加载通讯录: %s", e)
 
             # 2. 全量读取真实私聊好友（local_type=1 且未删除非公众号），并直接复用微信原生拼音索引列（~35ms 极速构建）
@@ -159,13 +475,13 @@ class WeChatTransport:
                             continue
                         py_full = f"{r['remark_quan_pin'] or ''} {r['quan_pin'] or ''}".strip().lower()
                         py_init = f"{r['remark_pin_yin_initial'] or ''} {r['pin_yin_initial'] or ''}".strip().lower()
-                        if not py_full and lazy_pinyin is not None:
+                        if not py_full and lazy_pinyin is not None and pinyin_style is not None:
                             try:
                                 base_str = f"{remark} {nick}".strip()
                                 py_full = "".join(lazy_pinyin(base_str)).lower()
-                                py_init = "".join(lazy_pinyin(base_str, style=Style.FIRST_LETTER)).lower()
-                            except Exception:
-                                pass
+                                py_init = "".join(lazy_pinyin(base_str, style=pinyin_style.FIRST_LETTER)).lower()
+                            except (ValueError, TypeError, RuntimeError) as exc:
+                                log.debug("生成联系人 %s 拼音索引失败: %s", u, exc)
                         last_ts, summary = sess_meta.get(u, (0, ""))
                         raw_contacts[u] = {
                             "wxid": u,
@@ -179,7 +495,7 @@ class WeChatTransport:
                             "_py_init": py_init,
                             "_search_blob": f"{remark} {nick} {alias} {u}".lower(),
                         }
-                except Exception as e:
+                except _DB_ERRORS as e:
                     log.warning("全量加载 contact.db 异常: %s", e)
                 finally:
                     conn.close()
@@ -317,37 +633,38 @@ class WeChatTransport:
         try:
             if self._gui is not None and self._gui.is_alive():
                 return True
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - UIA 窗口句柄失效时可能抛 COM/Win32 异常
+            log.debug("检测微信主窗状态异常，重置句柄: %s", exc)
             self._gui = None
         return False
 
     def ensure_wechat_awake(self) -> bool:
         """若微信未启动或在托盘，唤起 Weixin.exe 并绑定主窗（支持宽屏与竖屏 portrait 布局）。"""
-        from wechatauto.guia import WeChatGUI
-
         if self.is_ready_to_send():
             return True
+
+        from wechatauto.guia import WeChatGUI
 
         try:
             self._gui = WeChatGUI()
             return True
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - 初次探测失败后尝试拉起微信进程
+            log.debug("首次绑定 WeChatGUI 失败: %s", exc)
 
         exe = find_weixin_exe()
         if exe:
             log.info("未检测到可见微信主窗，尝试唤起 Weixin.exe: %s", exe)
             try:
                 subprocess.Popen([exe], close_fds=True)
-            except Exception as e:
+            except OSError as e:
                 log.warning("启动 Weixin.exe 失败: %s", e)
             for _ in range(12):
                 time.sleep(1.0)
                 try:
                     self._gui = WeChatGUI()
                     return True
-                except Exception:
-                    continue
+                except Exception as exc:  # noqa: BLE001 - 轮询等待微信主窗就绪
+                    log.debug("等待微信主窗就绪中: %s", exc)
         return False
 
     def _wait_user_idle(self) -> None:
@@ -360,11 +677,27 @@ class WeChatTransport:
                 return
             time.sleep(0.8)
 
+    def _resolve_self_wxid(self) -> str:
+        """获取己方 wxid；为空时尝试向 db 回查，绝不回退到 sender_id == 2 硬编码。"""
+        if self.self_wxid:
+            return self.self_wxid
+        try:
+            info = self.db.get_self_info() or {}
+            cand = str(info.get("username") or getattr(self.db, "wxid", "") or "").strip()
+            if cand:
+                self.self_wxid = cand
+                return cand
+        except _DB_ERRORS as exc:
+            log.warning("回查 self_wxid 失败: %s", exc)
+        log.error("self_wxid 为空，无法安全校验消息发送方身份（已拒绝回退至 sender_id!=2）")
+        return ""
+
     def _session_watermark(self, wxid: str) -> tuple[int, set[tuple[int, int]]]:
         """记录目标会话当前顶部消息的身份集合，作为本次发送回读的门槛。"""
         try:
             rows = self.db.get_messages(wxid, limit=8) or []
-        except Exception:
+        except _DB_ERRORS as exc:
+            log.debug("读取会话水位失败 (wxid=%s): %s", wxid, exc)
             return 0, set()
         if not rows:
             return 0, set()
@@ -373,20 +706,24 @@ class WeChatTransport:
         return seq, ids
 
     def _verify_landed(self, wxid: str, text: str, watermark: tuple[int, set[tuple[int, int]]], timeout: float = 8.0) -> bool:
-        """只在目标 wxid 的会话里回读，确认这条消息确实发给了正确的人。"""
+        """只在目标 wxid 的会话里回读，按 sender_username 确认文本确实发给了正确的人。"""
+        self_wxid = self._resolve_self_wxid()
+        if not self_wxid:
+            return False
         base_seq, seen_ids = watermark
         deadline = time.time() + timeout
         while True:
             try:
                 rows = self.db.get_messages(wxid, limit=8) or []
-            except Exception:
+            except _DB_ERRORS as exc:
+                log.debug("回读文本消息失败 (wxid=%s): %s", wxid, exc)
                 rows = []
             for m in rows:
                 seq = int(m.get("sort_seq") or 0)
                 ident = (seq, int(m.get("local_id") or 0))
                 if seq < base_seq or ident in seen_ids:
                     continue
-                if m.get("sender_id") != 2:
+                if (m.get("sender_username") or "") != self_wxid:
                     continue
                 if (m.get("content") or "") == text:
                     return True
@@ -394,8 +731,39 @@ class WeChatTransport:
                 return False
             time.sleep(0.6)
 
+    def _verify_image_landed(
+        self,
+        wxid: str,
+        watermark: tuple[int, set[tuple[int, int]]],
+        timeout: float = 8.0,
+    ) -> bool:
+        """只在目标 wxid 的会话里回读图片消息，彻底规避 vendor guia.py 模糊查找与 sender_id!=2。"""
+        self_wxid = self._resolve_self_wxid()
+        if not self_wxid:
+            return False
+        base_seq, seen_ids = watermark
+        deadline = time.time() + timeout
+        while True:
+            try:
+                rows = self.db.get_messages(wxid, limit=8) or []
+            except _DB_ERRORS as exc:
+                log.debug("回读图片消息失败 (wxid=%s): %s", wxid, exc)
+                rows = []
+            for m in rows:
+                seq = int(m.get("sort_seq") or 0)
+                ident = (seq, int(m.get("local_id") or 0))
+                if seq < base_seq or ident in seen_ids:
+                    continue
+                if (m.get("sender_username") or "") != self_wxid:
+                    continue
+                if m.get("type") == "图片":
+                    return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.6)
+
     def send_text(self, wxid: str, display_label: str, text: str) -> tuple[bool, str]:
-        """向指定联系人发送一条文本，带剪贴板还原 + 按 wxid 精确回读确认。"""
+        """向指定联系人发送一条文本，带多格式剪贴板快照恢复 + 按 wxid 精确回读确认。"""
         if "@chatroom" in wxid:
             return False, "禁止向群聊发送"
         with self._send_lock:
@@ -403,44 +771,53 @@ class WeChatTransport:
                 return False, "微信主窗口未就绪（可能未登录或锁屏）"
             self._wait_user_idle()
             watermark = self._session_watermark(wxid)
-            saved_clip = None
-            try:
-                saved_clip = pyperclip.paste()
-            except Exception:
-                pass
+            snap = _ClipboardSnapshot()
+            snap.save()
             try:
                 # 驱动界面打开会话必须传备注名/昵称（搜索框不认 wxid），因此这里关掉 vendor 的模糊回读
                 resp = self._gui.send_msg(text, who=display_label, verify=False)
                 if not resp.is_success:
                     return False, str(resp.get("message") or "发送未确认")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 外部 GUI 发送边界，异常需重置句柄并返回错误
                 self._gui = None
                 return False, f"发送异常: {e}"
             finally:
-                if saved_clip is not None:
-                    try:
-                        pyperclip.copy(saved_clip)
-                    except Exception:
-                        pass
+                try:
+                    snap.restore(expected_written_text=text)
+                except Exception as exc:  # noqa: BLE001 - 吞掉剪贴板恢复异常，绝不覆盖发送结果
+                    log.warning("恢复剪贴板快照时发生未预期异常: %s", exc)
             if self._verify_landed(wxid, text, watermark):
                 return True, "ok"
             return False, "发送器报告成功，但未在目标会话回读到该消息（疑似发错人或未落库），已停止后续动作"
 
     def send_image(self, wxid: str, display_label: str, image_path: Path) -> tuple[bool, str]:
+        """向指定联系人发送图片，带多格式剪贴板快照恢复 + 自研精确 wxid 回读确认。"""
         if "@chatroom" in wxid:
             return False, "禁止向群聊发图"
         with self._send_lock:
             if not self.ensure_wechat_awake() or self._gui is None:
                 return False, "微信主窗口未就绪"
             self._wait_user_idle()
+            watermark = self._session_watermark(wxid)
+            abs_img = os.path.abspath(str(image_path))
+            snap = _ClipboardSnapshot()
+            snap.save()
             try:
-                resp = self._gui.send_image(str(image_path), who=display_label, verify=True)
-                if resp.is_success:
-                    return True, "图片已发送并确认"
-                return False, str(resp.get("message") or "图片发送未确认")
-            except Exception as e:
+                # 关掉 vendor verify，规避 guia.py:2650 模糊查联系人及 2665 行 sender_id != 2 缺陷
+                resp = self._gui.send_image(str(image_path), who=display_label, verify=False)
+                if not resp.is_success:
+                    return False, str(resp.get("message") or "图片发送未确认")
+            except Exception as e:  # noqa: BLE001 - 外部 GUI 发图边界，异常需重置句柄并返回错误
                 self._gui = None
                 return False, f"发图异常: {e}"
+            finally:
+                try:
+                    snap.restore(expected_written_files=[abs_img])
+                except Exception as exc:  # noqa: BLE001 - 吞掉剪贴板恢复异常，绝不覆盖发送结果
+                    log.warning("发图后恢复剪贴板快照时发生未预期异常: %s", exc)
+            if self._verify_image_landed(wxid, watermark):
+                return True, "图片已发送并确认"
+            return False, "图片发送器报告成功，但未在目标会话回读到该图片（疑似发错人或未落库），已停止后续动作"
 
 
 class FakeTransport:
@@ -482,7 +859,7 @@ class FakeTransport:
                 continue
             if not kw or kw in v["display_label"].lower() or kw in v["nickname"].lower() or kw in v["wxid"].lower():
                 days, lbl, is_rec = WeChatTransport._format_recency(last_ts, now)
-                item = dict(v)
+                item: dict[str, Any] = dict(v)
                 item.setdefault("summary", "")
                 item["last_ts"] = last_ts
                 item["days_since_last"] = days
