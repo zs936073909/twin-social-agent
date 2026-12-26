@@ -29,7 +29,7 @@ flowchart LR
     ENG <--> RAG["Hybrid Distillation RAG<br/>10部心理学与追女书库 + 512d BGE + LLM炼丹炉"]
     ENG <--> GW["Multi-Relay LLM Gateway<br/>单源多选批量入池 + 分级熔断 + 真探活"]
     ENG <--> DB[("Shared SQLite<br/>twin.sqlite3")]
-    ENG <--> UI["Zero-Build Desktop WebUI<br/>Tailwind + daisyUI + Alpine + SVG五维雷达"]
+    ENG <--> UI["Zero-Build Desktop WebUI<br/>Tailwind + Alpine + SVG五维雷达"]
     AGENT["外部 Frontier Agent<br/>(Claude / Gemini / Cursor / Codex)"] <-->|"Plan B MCP v0.5.0<br/>零外部API Key · 实时热整改方案A"| MCP["11-Tool Native MCP Bridge"]
     MCP <-->|"HTTP /api/agent/inspect & tune<br/>零重启实时个性化整改"| UI
     MCP <--> DB
@@ -138,7 +138,7 @@ cd twin-social-agent
 
 - **本地隐私优先**：所有聊天记录、SQLite 数据库、密钥与个人照片均仅保存在你本机磁盘，`.gitignore` 已默认强隔离一切敏感数据，绝不上传任何第三方统计服务器。
 - **正向情感伦理边界**：本项目明确反对并剔除了任何精神打压、冷暴力、情感虐待、虚假人设欺骗与强行骚扰；内置「明确拒绝立即 0 调用停机」「线下见面与关系确认交由本人拍板」硬锁，倡导真诚、松弛、边界清晰、双向互惠的亲密关系沟通。
-- **致谢开源生态**：微信底层能力基于 [wechatauto-replica](vendor/wechatauto_fork/LICENSE) 本地分支改进；本地语义向量基于 `BAAI/bge-small-zh-v1.5`；零构建界面采用 `Tailwind CSS`、`daisyUI`、`Alpine.js` 与 `bigger-picture`。
+- **致谢开源生态**：微信底层能力基于 [wechatauto-replica](vendor/wechatauto_fork/LICENSE) 本地分支改进；本地语义向量基于 `BAAI/bge-small-zh-v1.5`；零构建界面采用 `Tailwind CSS`、`Alpine.js` 与 `bigger-picture`。
 
 ## 贡献与参与
 
