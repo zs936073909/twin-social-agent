@@ -37,6 +37,7 @@ CSP_HEADER = (
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' blob: data:; "
     "connect-src 'self'; "
+    "object-src 'none'; "
     "frame-ancestors 'none'; "
     "base-uri 'self'"
 )
@@ -198,6 +199,12 @@ class PanelServer:
                 parsed = urlparse(self.path)
                 if not self._host_ok():
                     self._send_json({"ok": False, "error": "非法 Host"}, 403)
+                    return
+
+                if parsed.path == "/favicon.ico":
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self._add_security_headers()
+                    self.end_headers()
                     return
 
                 if parsed.path == "/api/bootstrap":

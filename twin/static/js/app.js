@@ -336,6 +336,9 @@ function twinApp() {
         st.llm_presets = this.staticMeta.llm_presets;
         st.root_dir = this.staticMeta.root_dir;
         st.python_exe = this.staticMeta.python_exe;
+        if (targetWxid && targetWxid !== this.curWxid) {
+          st.thread = [];
+        }
         this.state = st;
 
         let gotNewAlert = false;
@@ -1045,8 +1048,12 @@ function twinApp() {
       return 'bar-bad';
     },
     selectContact(wxid) {
+      const changed = wxid !== this.curWxid;
       this.curWxid = wxid;
       this.dirtyDossier = false;
+      if (changed) {
+        this.state = { ...this.state, thread: [] };
+      }
       const c = this.state.contacts.find(x => x.wxid === wxid);
       if (c) {
         this.dossierForm = {

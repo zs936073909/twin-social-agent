@@ -48,6 +48,13 @@ gap_push = 14                     # 推进档最小主动间隔（小时）
 gap_keep = 30                     # 维持档最小主动间隔（小时）
 gap_down = 96                     # 降档最小主动间隔（小时）
 
+[media_enrich]
+# 富媒体可选扩展（默认关闭，仅只读探测与按需调用；Linux 无原生 silkdec 时自动降级）
+voice_asr_enabled = false
+image_vlm_enabled = false
+asr_model = "whisper-1"
+vlm_model = "gpt-4o-mini"
+
 [panel]
 host = "127.0.0.1"
 port = 8765

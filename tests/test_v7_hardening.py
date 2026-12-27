@@ -345,6 +345,11 @@ def test_panel_http_security_and_closed_loop_apis(tmp_path: Path):
             assert r.headers.get("X-Content-Type-Options") == "nosniff"
             assert r.headers.get("X-Frame-Options") == "DENY"
             assert "default-src 'self'" in (r.headers.get("Content-Security-Policy") or "")
+            assert "object-src 'none'" in (r.headers.get("Content-Security-Policy") or "")
+
+        # 1b. /favicon.ico 返回 204 无内容避免 404 噪声
+        with urllib.request.urlopen(f"{base}/favicon.ico", timeout=5) as r_fav:
+            assert r_fav.status == 204
 
         # 2. 禁止 ?token= query 鉴权
         with pytest.raises(urllib.error.HTTPError) as exc:
