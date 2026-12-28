@@ -25,6 +25,16 @@ from urllib.parse import parse_qs, urlparse
 from twin.config import DATA
 from twin.llm import PROVIDER_PRESETS, fetch_remote_models, normalize_base_url
 from twin.media_adapters import get_media_adapters_status
+from twin.social_os import (
+    apply_drop,
+    build_overview,
+    chat_advisor,
+    compute_tone_mirror,
+    detect_platform_from_url,
+    generate_tone_variants,
+    ingest_drop,
+    recommend_ammo_for_contact,
+)
 from twin.storage.secrets import load_or_create_panel_token
 
 log = logging.getLogger("twin.panel")
@@ -239,7 +249,8 @@ class PanelServer:
                     except ValueError:
                         self._send_json({"ok": False, "error": "非法静态路径"}, 403)
                         return
-                    self._send_file(target, cache="public, max-age=86400")
+                    cache_hdr = "public, max-age=86400" if rel.startswith("vendor/") else "no-cache"
+                    self._send_file(target, cache=cache_hdr)
                     return
 
                 if parsed.path == "/api/photo/raw":
@@ -323,6 +334,25 @@ class PanelServer:
                     days = max(1, min(365, _safe_int_param((qs.get("days") or ["30"])[0], "days")))
                     wxid = (qs.get("wxid") or [""])[0]
                     return self._send_json({"ok": True, **eng.store.get_feedback_metrics(days=days, wxid=wxid)})
+
+                # ---------------- Twin v2 Personal Social OS ----------------
+                if parsed.path == "/api/social_os/overview":
+                    return self._send_json(build_overview(eng.store))
+
+                if parsed.path == "/api/social_os/tone":
+                    qs = parse_qs(parsed.query)
+                    wxid = (qs.get("wxid") or [""])[0].strip()
+                    if not wxid:
+                        raise ValueError("缺少必填参数 wxid")
+                    return self._send_json({"ok": True, **compute_tone_mirror(eng.store, wxid)})
+
+                if parsed.path == "/api/social_os/ammo/recommend":
+                    qs = parse_qs(parsed.query)
+                    wxid = (qs.get("wxid") or [""])[0].strip()
+                    if not wxid:
+                        raise ValueError("缺少必填参数 wxid")
+                    lim = max(1, min(10, _safe_int_param((qs.get("limit") or ["3"])[0], "limit")))
+                    return self._send_json({"ok": True, "items": recommend_ammo_for_contact(eng.store, wxid, limit=lim)})
 
                 self._send_json({"ok": False, "error": "接口不存在"}, 404)
 
@@ -808,6 +838,118 @@ class PanelServer:
                         "llm_pool": eng.store.llm_pool_summary(),
                         "readiness": eng.check_ready_to_chat()[1],
                     })
+
+                # ---------------- Twin v2 Personal Social OS ----------------
+                if p == "/api/social_os/drop":
+                    return self._send_json(
+                        ingest_drop(
+                            eng.store,
+                            eng.llm,
+                            _require_str(body, "raw_text"),
+                            wxid=str(body.get("wxid") or "").strip(),
+                            source_scene=str(body.get("source_scene") or "").strip(),
+                            use_llm=bool(body.get("use_llm", True)),
+                        )
+                    )
+
+                if p == "/api/social_os/drop/apply":
+                    return self._send_json(
+                        apply_drop(
+                            eng.store,
+                            _safe_int_param(body.get("id"), "id"),
+                            target_wxid=str(body.get("target_wxid") or "").strip(),
+                            apply_facts=bool(body.get("apply_facts", True)),
+                            apply_loops=bool(body.get("apply_loops", True)),
+                            apply_relations=bool(body.get("apply_relations", True)),
+                            save_as_ammo=bool(body.get("save_as_ammo", False)),
+                            ammo_vibe=str(body.get("ammo_vibe") or "casual").strip(),
+                        )
+                    )
+
+                if p == "/api/social_os/drop/dismiss":
+                    drop = eng.store.update_social_drop_status(_safe_int_param(body.get("id"), "id"), "dismissed")
+                    if not drop:
+                        return self._send_json({"ok": False, "error": "投喂记录不存在"}, 404)
+                    return self._send_json({"ok": True, "drop": drop})
+
+                if p == "/api/social_os/ammo/save":
+                    url = str(body.get("url") or "").strip()
+                    plat = str(body.get("source_platform") or "").strip()
+                    if not plat or plat == "auto":
+                        plat = detect_platform_from_url(url) if url else "note"
+                    raw_tags = body.get("tags")
+                    if isinstance(raw_tags, str):
+                        tags = [x.strip() for x in raw_tags.replace("，", ",").split(",") if x.strip()]
+                    elif isinstance(raw_tags, list):
+                        tags = [str(x).strip() for x in raw_tags if str(x).strip()]
+                    else:
+                        tags = []
+                    item = eng.store.add_ammo_item(
+                        title=_require_str(body, "title"),
+                        url=url,
+                        source_platform=plat,
+                        summary=str(body.get("summary") or "").strip(),
+                        tags=tags,
+                        vibe=str(body.get("vibe") or "casual").strip(),
+                    )
+                    return self._send_json({"ok": True, "item": item})
+
+                if p == "/api/social_os/ammo/delete":
+                    ok = eng.store.delete_ammo_item(_safe_int_param(body.get("id"), "id"))
+                    return self._send_json({"ok": ok})
+
+                if p == "/api/social_os/ammo/use":
+                    return self._send_json(
+                        eng.store.mark_ammo_used(
+                            _safe_int_param(body.get("id"), "id"),
+                            _require_str(body, "wxid"),
+                            caption=str(body.get("caption") or "").strip(),
+                        )
+                    )
+
+                if p == "/api/social_os/relation/save":
+                    rel = eng.store.save_person_relation(
+                        src_wxid=_require_str(body, "src_wxid"),
+                        dst_wxid=_require_str(body, "dst_wxid"),
+                        relation_kind=str(body.get("relation_kind") or "mutual_friend").strip(),
+                        note=str(body.get("note") or "").strip(),
+                        do_not_leak=bool(body.get("do_not_leak", False)),
+                    )
+                    return self._send_json({"ok": True, "relation": rel})
+
+                if p == "/api/social_os/relation/delete":
+                    ok = eng.store.delete_person_relation(_safe_int_param(body.get("id"), "id"))
+                    return self._send_json({"ok": ok})
+
+                if p == "/api/social_os/tone/variants":
+                    return self._send_json(
+                        generate_tone_variants(
+                            eng.store,
+                            eng.llm,
+                            _require_str(body, "wxid"),
+                            _require_str(body, "message"),
+                        )
+                    )
+
+                if p == "/api/social_os/tone/record_edit":
+                    rec = eng.store.record_tone_edit(
+                        wxid=_require_str(body, "wxid"),
+                        style_tier=str(body.get("style_tier") or "playful").strip(),
+                        original_draft=str(body.get("original_draft") or ""),
+                        final_text=_require_str(body, "final_text"),
+                        diff_summary=str(body.get("diff_summary") or ""),
+                    )
+                    return self._send_json({"ok": True, "edit": rec})
+
+                if p == "/api/social_os/advisor/chat":
+                    return self._send_json(
+                        chat_advisor(
+                            eng.store,
+                            eng.llm,
+                            _require_str(body, "message"),
+                            wxid=str(body.get("wxid") or "").strip(),
+                        )
+                    )
 
                 self._send_json({"ok": False, "error": "接口不存在"}, 404)
 

@@ -16,6 +16,7 @@ from twin.storage.secrets import (
     load_or_create_panel_token,
     read_panel_token,
 )
+from twin.storage.social_os import SocialOSMixin
 
 __all__ = [
     "SECRET_FILE",
@@ -26,6 +27,7 @@ __all__ = [
     "ProvidersMixin",
     "SecretDecryptError",
     "SecretStorageError",
+    "SocialOSMixin",
     "decrypt_secret",
     "encrypt_secret",
     "init_and_migrate",

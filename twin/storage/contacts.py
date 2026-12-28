@@ -199,6 +199,14 @@ class ContactsMixin:
                 if purge_timeline_refs:
                     cur = self._conn.execute("DELETE FROM daily_timeline WHERE source_wxid=?", (wxid,))
                     counts["daily_timeline"] = max(0, int(cur.rowcount or 0))
+                for tbl, where_sql, params in (
+                    ("social_drops", "wxid=?", (wxid,)),
+                    ("ammo_usage", "wxid=?", (wxid,)),
+                    ("person_relations", "src_wxid=? OR dst_wxid=?", (wxid, wxid)),
+                    ("tone_edits", "wxid=?", (wxid,)),
+                ):
+                    cur = self._conn.execute(f"DELETE FROM {tbl} WHERE {where_sql}", params)
+                    counts[tbl] = max(0, int(cur.rowcount or 0))
                 self._conn.commit()
 
         run_with_retry(_write)

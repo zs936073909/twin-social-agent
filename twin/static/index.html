@@ -30,7 +30,7 @@
     };
   </script>
   <script src="/static/vendor/bigger-picture.min.js"></script>
-  <script type="module" src="/static/js/app.js"></script>
+  <script type="module" src="/static/js/app.js?v=2.1"></script>
   <script defer src="/static/vendor/alpine.min.js"></script>
   <style>
     /* ---------- 设计令牌（欧易风格：深色、克制、高密度） ---------- */
@@ -231,7 +231,7 @@
     .dlg-sm { width: min(400px, 92vw); }
 
     /* ---------- 通知条 ---------- */
-    .tfy { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+    .tfy { position: fixed; right: 16px; top: 56px; z-index: 60; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
     .tfy-i {
       pointer-events: auto; min-width: 220px; max-width: 380px; padding: 8px 12px;
       border-radius: 4px; border: 1px solid var(--line); border-left-width: 2px;
@@ -365,6 +365,20 @@
 
       <!-- 导航 -->
       <nav class="p-2 space-y-0.5 flex-1">
+        <div class="px-2 pt-0.5 pb-1 text-2xs text-t3">Personal Social OS</div>
+        <button class="nav-i" :class="{'on': view==='command'}" @click="view='command'; loadSocialOs(true)">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 3.5h11v9h-11z"/><path d="M5 6.5h6M5 9.5h3.5"/></svg>
+          <span class="flex-1 truncate">参谋室</span>
+          <span class="chip mono" :class="pendingDrops.length ? 'chip-warn' : 'chip-acc'"
+                x-text="pendingDrops.length ? (pendingDrops.length + '待办') : '总控'"></span>
+        </button>
+        <button class="nav-i" :class="{'on': view==='orbit'}" @click="view='orbit'; loadSocialOs(true); $nextTick(() => renderSocialOsCharts())">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2.2"/><circle cx="12.2" cy="4.8" r="1" fill="currentColor"/></svg>
+          <span class="flex-1 truncate">星盘与棱镜</span>
+          <span class="chip mono" x-text="(socialOs.orbit.summary.leak_wall_count||0) ? (socialOs.orbit.summary.leak_wall_count + '墙') : ((socialOs.orbit.summary.total_nodes||0) + '星')"></span>
+        </button>
+
+        <div class="px-2 pt-3 pb-1 text-2xs text-t3">分身配置 · 对话</div>
         <button class="nav-i" :class="{'on': view==='providers'}" @click="view='providers'">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="2.5" width="11" height="4" rx="1"/><rect x="2.5" y="9.5" width="11" height="4" rx="1"/><path d="M5 4.5h.01M5 11.5h.01"/></svg>
           <span class="flex-1 truncate">模型与中转站</span>
@@ -422,6 +436,599 @@
 
     <!-- ================= 主内容区 ================= -->
     <main class="flex-1 min-w-0 overflow-y-auto thin-scroll p-4" :class="booting ? 'opacity-40 pointer-events-none' : ''">
+
+      <!-- ================= VIEW: 参谋室 (Personal Social OS v2) ================= -->
+      <section x-show="view==='command'" class="space-y-4 max-w-[1320px] mx-auto">
+        <!-- 每日 1 分钟社交晨报 -->
+        <div class="pnl">
+          <div class="pnl-h">
+            <div class="min-w-0">
+              <div class="pnl-t flex items-center gap-2">
+                <span>每日 1 分钟社交晨报</span>
+                <span class="chip mono chip-acc" x-text="socialOs.brief.date || 'TODAY'"></span>
+              </div>
+              <div class="pnl-s" x-text="socialOs.brief.headline"></div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <span class="chip mono" :class="socialOs.brief.counts.alerts ? 'chip-warn' : ''">提醒 <b x-text="socialOs.brief.counts.alerts"></b></span>
+              <span class="chip mono" :class="pendingDrops.length ? 'chip-acc' : ''">投喂 <b x-text="pendingDrops.length"></b></span>
+              <span class="chip mono">开环 <b x-text="socialOs.brief.counts.due_loops"></b></span>
+              <span class="chip mono" :class="socialOs.brief.counts.quiet ? 'chip-warn' : ''">静默14d+ <b x-text="socialOs.brief.counts.quiet"></b></span>
+              <button class="b b-xs b-sec" @click="loadSocialOs()" :disabled="busySocialOs">
+                <span x-show="busySocialOs" class="spin"></span>
+                <span>刷新盘面</span>
+              </button>
+            </div>
+          </div>
+          <div x-show="(socialOs.brief.action_items || []).length > 0" class="px-4 py-2.5 bg-bg flex flex-wrap items-center gap-2">
+            <span class="text-2xs text-t3">今日优先：</span>
+            <template x-for="(act, idx) in (socialOs.brief.action_items || [])" :key="act.kind + '_' + idx">
+              <button type="button" class="chip chip-btn"
+                      :class="act.priority <= 1 ? 'chip-warn' : (act.priority === 2 ? 'chip-acc' : '')"
+                      @click="act.target_view === 'chat' ? jumpToChat(act.wxid) : (advisorWxid = act.wxid || '')"
+                      x-text="(act.label ? '[' + act.label + '] ' : '') + act.title"></button>
+            </template>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <!-- 左：万能投喂箱 + 待处理卡片 + 私人弹药库 -->
+          <div class="lg:col-span-7 space-y-4 min-w-0">
+            <!-- 万能投喂箱 -->
+            <div class="pnl">
+              <div class="pnl-h">
+                <div class="min-w-0">
+                  <div class="pnl-t">万能投喂箱 <span class="text-xs font-normal text-t3">无需切账号 RPA，跨平台线索随手丢</span></div>
+                  <div class="pnl-s">粘贴抖音 / 小红书 / B站 / QQ / 微信链接或线下随手记，自动抽取 URL、事实偏好、待跟进开环与「防漏嘴」关系线索。</div>
+                </div>
+              </div>
+              <div class="pnl-b space-y-2.5">
+                <textarea class="fld" rows="3" aria-label="万能投喂输入框"
+                          x-model="dropForm.raw_text"
+                          placeholder="示例：刚刷到抖音说林夏喜欢冷萃咖啡 https://v.douyin.com/abc123；她下周四考科二，千万别告诉老周她也在准备换工作"></textarea>
+                <div class="flex flex-wrap items-center gap-2">
+                  <select class="fld w-40" aria-label="关联联系人" x-model="dropForm.wxid">
+                    <option value="">自动识别联系人</option>
+                    <template x-for="c in state.contacts" :key="'drop_c_' + c.wxid">
+                      <option :value="c.wxid" x-text="c.label"></option>
+                    </template>
+                  </select>
+                  <select class="fld w-32" aria-label="线索来源场景" x-model="dropForm.source_scene">
+                    <option value="">自动识别来源</option>
+                    <option value="douyin">抖音</option>
+                    <option value="xiaohongshu">小红书</option>
+                    <option value="bilibili">B站</option>
+                    <option value="wechat">微信</option>
+                    <option value="qq">QQ</option>
+                    <option value="offline">线下见闻</option>
+                    <option value="note">随手记</option>
+                  </select>
+                  <button class="b b-pri ml-auto" @click="submitDrop()" :disabled="busyDrop">
+                    <span x-show="busyDrop" class="spin"></span>
+                    <span>拆解入箱</span>
+                  </button>
+                </div>
+
+                <!-- 待处理投喂卡片 -->
+                <div x-show="pendingDrops.length > 0" class="pt-2 space-y-2">
+                  <div class="text-2xs text-t3">待落库线索（<span x-text="pendingDrops.length"></span> 条）</div>
+                  <template x-for="d in pendingDrops" :key="'pd_' + d.id">
+                    <div class="rounded border border-line bg-bg p-3 text-xs space-y-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span class="chip chip-acc" x-text="sceneLabel(d.source_scene)"></span>
+                          <span class="font-medium truncate" x-text="d.parsed_summary || d.raw_text.slice(0, 48)"></span>
+                        </div>
+                        <a x-show="safeUrl(d.extracted_url)" :href="safeUrl(d.extracted_url)"
+                           target="_blank" rel="noopener noreferrer"
+                           class="text-2xs text-acc hover:underline shrink-0">打开原链接 ↗</a>
+                      </div>
+                      <div class="flex flex-wrap gap-1.5 text-2xs">
+                        <template x-for="(f, fi) in (d.parsed_facts || [])" :key="'df_' + d.id + '_' + fi">
+                          <span class="chip chip-ok" x-text="'偏好: ' + f"></span>
+                        </template>
+                        <template x-for="(lp, li) in (d.parsed_loops || [])" :key="'dl_' + d.id + '_' + li">
+                          <span class="chip chip-acc" x-text="'开环: ' + lp.event"></span>
+                        </template>
+                        <template x-for="(rl, ri) in (d.parsed_relations || [])" :key="'dr_' + d.id + '_' + ri">
+                          <span class="chip" :class="rl.do_not_leak ? 'chip-bad' : 'chip-warn'"
+                                x-text="(rl.do_not_leak ? '防漏嘴: ' : '关联: ') + (rl.dst_label || rl.dst_wxid)"></span>
+                        </template>
+                        <template x-for="(tg, ti) in (d.parsed_tags || [])" :key="'dt_' + d.id + '_' + ti">
+                          <span class="chip" x-text="'#' + tg"></span>
+                        </template>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-2 pt-1 border-t border-line/60">
+                        <select class="fld w-36 h-6 text-2xs" aria-label="落库目标联系人" x-model="dropTargetMap[d.id]">
+                          <option value="">不绑特定人</option>
+                          <template x-for="c in state.contacts" :key="'dt_c_' + d.id + '_' + c.wxid">
+                            <option :value="c.wxid" x-text="c.label"></option>
+                          </template>
+                        </select>
+                        <button class="b b-xs b-pri" @click="applyDropCard(d, false)">一键落库</button>
+                        <button class="b b-xs b-sec" @click="applyDropCard(d, true)">落库+存弹药</button>
+                        <button class="b b-xs b-gho ml-auto" @click="dismissDropCard(d.id)">忽略</button>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+              </div>
+            </div>
+
+            <!-- 私人社交弹药库 -->
+            <div class="pnl">
+              <div class="pnl-h">
+                <div class="min-w-0">
+                  <div class="pnl-t">私人社交弹药库 <span class="text-xs font-normal text-t3" x-text="(socialOs.ammo || []).length + ' 条库存'"></span></div>
+                  <div class="pnl-s">囤下刷到的抖音/小红书/B站好梗与文章，按联系人偏好自动推荐 Top-3 未使用弹药及附言，发前一键复制。</div>
+                </div>
+                <select class="fld w-36 shrink-0" aria-label="推荐弹药目标联系人" x-model="ammoWxid" @change="loadAmmoRecs(ammoWxid)">
+                  <option value="">选人看推荐</option>
+                  <template x-for="c in state.contacts" :key="'ammo_c_' + c.wxid">
+                    <option :value="c.wxid" x-text="c.label"></option>
+                  </template>
+                </select>
+              </div>
+              <div class="pnl-b space-y-3">
+                <!-- Top-3 智能推荐 -->
+                <div x-show="ammoWxid && ammoRecs.length > 0" class="rounded border border-acc/35 bg-acc/5 p-3 space-y-2">
+                  <div class="text-xs font-semibold text-acc" x-text="'为「' + contactLabel(ammoWxid) + '」推荐的 Top-' + ammoRecs.length + ' 未使用弹药'"></div>
+                  <template x-for="rec in ammoRecs" :key="'rec_' + rec.id">
+                    <div class="rounded border border-line bg-bg p-2.5 text-xs space-y-1.5">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1.5 min-w-0">
+                          <span class="chip chip-ok mono" x-text="rec.score + '分'"></span>
+                          <span class="chip" x-text="sceneLabel(rec.source_platform)"></span>
+                          <span class="font-medium truncate" x-text="rec.title"></span>
+                        </div>
+                        <a x-show="safeUrl(rec.url)" :href="safeUrl(rec.url)" target="_blank" rel="noopener noreferrer"
+                           class="text-2xs text-acc hover:underline shrink-0">查看 ↗</a>
+                      </div>
+                      <div class="text-2xs text-t2" x-text="'推荐附言：「' + rec.suggested_caption + '」'"></div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <template x-for="(rs, rsi) in (rec.match_reasons || [])" :key="'rs_' + rec.id + '_' + rsi">
+                          <span class="chip" x-text="rs"></span>
+                        </template>
+                        <button class="b b-xs b-sec ml-auto" @click="copyAmmoAndUse(rec, false)">复制附言</button>
+                        <button class="b b-xs b-pri" @click="copyAmmoAndUse(rec, true)">复制并标已发</button>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- 快速入库 -->
+                <div class="grid grid-cols-1 md:grid-cols-12 gap-2">
+                  <input type="text" class="fld md:col-span-5" aria-label="弹药标题" x-model="ammoForm.title" placeholder="标题/好梗（如 超冷门手冲咖啡探店）"/>
+                  <input type="text" class="fld md:col-span-4" aria-label="弹药链接" x-model="ammoForm.url" placeholder="https:// 链接（可选，自动识别平台）"/>
+                  <select class="fld md:col-span-3" aria-label="弹药氛围" x-model="ammoForm.vibe">
+                    <option value="casual">轻松日常</option>
+                    <option value="humorous">幽默玩梗</option>
+                    <option value="warm">温暖走心</option>
+                    <option value="aesthetic">审美质感</option>
+                    <option value="insight">干货观点</option>
+                  </select>
+                  <input type="text" class="fld md:col-span-9" aria-label="弹药标签" x-model="ammoForm.tags" placeholder="标签，逗号分隔（如 咖啡, 探店, 周末）"/>
+                  <button class="b b-sec md:col-span-3" @click="saveAmmo()" :disabled="busyAmmo">
+                    <span x-show="busyAmmo" class="spin"></span>
+                    <span>+ 存入弹药库</span>
+                  </button>
+                </div>
+
+                <!-- 库存列表 -->
+                <div x-show="(socialOs.ammo || []).length === 0" class="text-center text-xs text-t3 py-4">
+                  暂无弹药库存。平时刷到有趣视频或文章，粘贴在上方就能随时匹配发送。
+                </div>
+                <div x-show="(socialOs.ammo || []).length > 0" class="max-h-52 overflow-y-auto thin-scroll border border-line rounded">
+                  <table class="tbl">
+                    <thead>
+                      <tr>
+                        <th>标题 / 标签</th>
+                        <th>平台</th>
+                        <th>氛围</th>
+                        <th class="r">已用</th>
+                        <th class="r">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <template x-for="it in (socialOs.ammo || [])" :key="'am_' + it.id">
+                        <tr>
+                          <td class="max-w-[260px]">
+                            <div class="truncate font-medium" x-text="it.title"></div>
+                            <div class="text-2xs text-t3 truncate" x-text="(it.tags || []).map(t => '#' + t).join(' ')"></div>
+                          </td>
+                          <td><span class="chip" x-text="sceneLabel(it.source_platform)"></span></td>
+                          <td class="text-t2" x-text="vibeLabel(it.vibe)"></td>
+                          <td class="r mono text-t2" x-text="it.used_count"></td>
+                          <td class="r whitespace-nowrap">
+                            <a x-show="safeUrl(it.url)" :href="safeUrl(it.url)" target="_blank" rel="noopener noreferrer"
+                               class="b b-xs b-gho text-acc">↗</a>
+                            <button class="b b-xs b-gho text-down" @click="deleteAmmo(it.id)">删</button>
+                          </td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右：AI 参谋对话口 -->
+          <div class="lg:col-span-5 pnl flex flex-col lg:sticky lg:top-0" style="min-height: 540px; max-height: calc(100vh - 150px);">
+            <div class="pnl-h">
+              <div class="min-w-0">
+                <div class="pnl-t">AI 参谋对话口</div>
+                <div class="pnl-s">经出站隐私脱敏与隔离保护；无 LLM 时自动启用离线数据参谋。</div>
+              </div>
+              <select class="fld w-32 shrink-0" aria-label="参谋焦点联系人" x-model="advisorWxid">
+                <option value="">全局盘面</option>
+                <template x-for="c in state.contacts" :key="'adv_c_' + c.wxid">
+                  <option :value="c.wxid" x-text="c.label"></option>
+                </template>
+              </select>
+            </div>
+
+            <div class="flex-1 overflow-y-auto thin-scroll p-3 bg-bg space-y-3" x-ref="advisorScroll">
+              <template x-for="m in advisorMessages" :key="m.id">
+                <div class="space-y-1.5">
+                  <div class="rounded border p-2.5 text-xs leading-relaxed"
+                       :class="m.role === 'user' ? 'border-acc/50 bg-acc/10 ml-6' : 'border-line bg-panel mr-4'">
+                    <div class="flex items-center justify-between text-2xs text-t3 mb-1">
+                      <span x-text="m.role === 'user' ? '我' : 'Social OS 参谋'"></span>
+                      <span class="mono" x-text="m.meta || ''"></span>
+                    </div>
+                    <div class="whitespace-pre-wrap" x-text="m.text"></div>
+                    <template x-for="(w, wi) in (m.warnings || [])" :key="m.id + '_w_' + wi">
+                      <div class="mt-2 rounded border border-down/40 bg-down/10 px-2 py-1 text-2xs text-down" x-text="w"></div>
+                    </template>
+                  </div>
+                  <div x-show="(m.suggestions || []).length > 0" class="flex flex-wrap gap-1.5 pl-1">
+                    <template x-for="(sg, sgi) in (m.suggestions || [])" :key="m.id + '_s_' + sgi">
+                      <button type="button" class="chip chip-btn chip-acc" @click="askAdvisor(sg)" x-text="sg"></button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <div class="p-3 border-t border-line space-y-2">
+              <div class="flex flex-wrap gap-1.5">
+                <button class="chip chip-btn" @click="askAdvisor('今天先推进谁')">今天先推进谁</button>
+                <button class="chip chip-btn" @click="askAdvisor('帮我复盘能量账本')">复盘能量账本</button>
+                <button class="chip chip-btn" @click="askAdvisor('推荐一条弹药')">推荐一条弹药</button>
+                <button class="chip chip-btn" @click="askAdvisor('谁最容易漏嘴')">查防漏嘴红线</button>
+              </div>
+              <div class="flex items-center gap-2">
+                <input type="text" class="fld flex-1" aria-label="向 AI 参谋提问"
+                       x-model="advisorInput"
+                       @keydown.enter.prevent="askAdvisor()"
+                       placeholder="问问参谋：今天该先找谁 / 这句话怎么回更克制…"/>
+                <button class="b b-pri shrink-0" @click="askAdvisor()" :disabled="busyAdvisor">
+                  <span x-show="busyAdvisor" class="spin"></span>
+                  <span>提问</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW: 星盘与棱镜 (同心圆轨道 + 风格棱镜 + 能量账本) ================= -->
+      <section x-show="view==='orbit'" class="space-y-4 max-w-[1320px] mx-auto">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="seg">
+            <button class="seg-i" :class="{'on': orbitSubTab==='orbit'}" @click="orbitSubTab='orbit'; $nextTick(() => renderOrbitSvg())">同心圆星盘 &amp; 风格棱镜</button>
+            <button class="seg-i" :class="{'on': orbitSubTab==='ledger'}" @click="orbitSubTab='ledger'; $nextTick(() => renderLedgerSvg())">社交能量账本 &amp; 盲点体检</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="chip mono">总星体 <b x-text="socialOs.orbit.summary.total_nodes"></b></span>
+            <span class="chip mono chip-ok">核心内环 <b x-text="socialOs.orbit.summary.inner_count"></b></span>
+            <span class="chip mono chip-acc">1-hop 连线 <b x-text="socialOs.orbit.summary.edge_count"></b></span>
+            <span class="chip mono" :class="socialOs.orbit.summary.leak_wall_count ? 'chip-bad' : ''">防漏嘴墙 <b x-text="socialOs.orbit.summary.leak_wall_count"></b></span>
+          </div>
+        </div>
+
+        <!-- 子视图 1：同心圆星盘 + 风格棱镜 -->
+        <div x-show="orbitSubTab==='orbit'" class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <!-- 左：纯 SVG 同心圆轨道 -->
+          <div class="lg:col-span-7 pnl">
+            <div class="pnl-h">
+              <div class="min-w-0">
+                <div class="pnl-t">同心圆社交轨道 <span class="text-xs font-normal text-t3">按象限分扇区 · 按热度/近度分环</span></div>
+                <div class="pnl-s">告别乱糟糟的毛线球。点击任意星体查看 1-hop 关系链、防漏嘴隔离墙、语气指纹与三档回复变体。</div>
+              </div>
+              <div class="flex flex-wrap gap-1">
+                <button class="chip chip-btn" :class="{'chip-sel': orbitFilterSector==='all'}" @click="orbitFilterSector='all'; $nextTick(() => renderOrbitSvg())">全部</button>
+                <template x-for="sec in (socialOs.orbit.sectors || [])" :key="'secf_' + sec.key">
+                  <button class="chip chip-btn" :class="{'chip-sel': orbitFilterSector===sec.key}"
+                          @click="orbitFilterSector = sec.key; $nextTick(() => renderOrbitSvg())"
+                          x-text="sec.label + ' ' + sec.count"></button>
+                </template>
+              </div>
+            </div>
+            <div class="pnl-b bg-bg p-3">
+              <svg viewBox="0 0 560 440" class="w-full h-auto select-none" role="img" aria-label="同心圆社交关系轨道图">
+                <!-- 同心环 -->
+                <circle cx="280" cy="220" r="182" fill="none" stroke="#2a2a2a" stroke-dasharray="3 4"/>
+                <circle cx="280" cy="220" r="134" fill="none" stroke="#2a2a2a" stroke-dasharray="3 4"/>
+                <circle cx="280" cy="220" r="88" fill="none" stroke="#2f2f2f"/>
+                <circle cx="280" cy="220" r="46" fill="none" stroke="#363636"/>
+                <!-- 环标签 -->
+                <text x="280" y="49" text-anchor="middle" fill="#5c5c5c" font-size="10">静默 / 外环</text>
+                <text x="280" y="138" text-anchor="middle" fill="#5c5c5c" font-size="10">核心内环</text>
+                <!-- 原生 DOM SVG 图层（避开 HTML5 <template> 与 Alpine $refs 在 SVG 命名空间失效问题） -->
+                <g id="twin-orbit-layer" x-ref="orbitLayer"></g>
+                <!-- 中心「我」 -->
+                <circle cx="280" cy="220" r="16" fill="#121212" stroke="#00a8ff" stroke-width="1.5"/>
+                <circle cx="280" cy="220" r="16" fill="#00a8ff" fill-opacity="0.16"/>
+                <text x="280" y="224" text-anchor="middle" fill="#e6e6e6" font-size="11" font-weight="600">我</text>
+              </svg>
+              <div class="flex flex-wrap items-center justify-between gap-2 mt-2 pt-2 border-t border-line text-2xs text-t3">
+                <div class="flex flex-wrap items-center gap-3">
+                  <span class="inline-flex items-center gap-1"><i class="w-2 h-2 rounded-full inline-block" style="background:#f6465d"></i>恋爱推进</span>
+                  <span class="inline-flex items-center gap-1"><i class="w-2 h-2 rounded-full inline-block" style="background:#00a8ff"></i>普通朋友</span>
+                  <span class="inline-flex items-center gap-1"><i class="w-2 h-2 rounded-full inline-block" style="background:#f0b90b"></i>工作/客户</span>
+                  <span class="inline-flex items-center gap-1"><i class="w-2 h-2 rounded-full inline-block" style="background:#0ecb81"></i>家人长辈</span>
+                </div>
+                <span class="text-down">红色虚线 = 防漏嘴隔离墙</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右：节点检视 + 1-hop 关系防漏嘴 + 风格棱镜 -->
+          <div class="lg:col-span-5 space-y-4 min-w-0">
+            <div x-show="!selectedOrbitNode" class="pnl pnl-b text-center text-xs text-t3 py-10">
+              点击左侧星盘任意联系人，查看防漏嘴关系链、语气指纹与三档回复变体
+            </div>
+            <template x-if="selectedOrbitNode">
+              <div class="space-y-4">
+                <!-- 节点概览 -->
+                <div class="pnl pnl-b space-y-2.5 text-xs">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                      <div class="text-sm font-semibold truncate" x-text="selectedOrbitNode.label"></div>
+                      <div class="text-2xs text-t3 mt-0.5"
+                           x-text="selectedOrbitNode.sector_label + ' · 热度 ' + selectedOrbitNode.heat_score + ' · 距上次互动 ' + (selectedOrbitNode.days_since_last >= 99 ? '无记录' : selectedOrbitNode.days_since_last + ' 天')"></div>
+                    </div>
+                    <button class="b b-xs b-sec shrink-0" @click="jumpToChat(selectedOrbitNode.wxid)">去聊天台 →</button>
+                  </div>
+                </div>
+
+                <!-- 1-hop 关系链 & 防漏嘴墙 -->
+                <div class="pnl">
+                  <div class="px-3 py-2 border-b border-line flex items-center justify-between">
+                    <span class="sub-t">1-hop 关系链 &amp; 防漏嘴隔离墙</span>
+                    <span class="chip mono" :class="(toneMirror?.relations || []).some(r => r.do_not_leak) ? 'chip-bad' : ''"
+                          x-text="((toneMirror?.relations || []).length) + ' 条'"></span>
+                  </div>
+                  <div class="p-3 space-y-2 text-xs">
+                    <div x-show="!(toneMirror?.relations || []).length" class="text-t3 text-2xs">暂无 1-hop 关系连线。如有共同好友或不能互提的人，在下方添加。</div>
+                    <template x-for="r in (toneMirror?.relations || [])" :key="'mr_' + r.id">
+                      <div class="flex items-start justify-between gap-2 rounded border px-2.5 py-1.5"
+                           :class="r.do_not_leak ? 'border-down/45 bg-down/10' : 'border-line bg-bg'">
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-1.5">
+                            <span class="font-medium" x-text="r.other_label"></span>
+                            <span class="chip" :class="r.do_not_leak ? 'chip-bad' : 'chip-acc'" x-text="r.do_not_leak ? '防漏嘴' : relationKindLabel(r.relation_kind)"></span>
+                          </div>
+                          <div x-show="r.note" class="text-2xs text-t2 mt-0.5 break-all" x-text="r.note"></div>
+                        </div>
+                        <button class="b b-xs b-gho text-down shrink-0" @click="deleteRelation(r.id)">删</button>
+                      </div>
+                    </template>
+                    <div class="pt-2 border-t border-line space-y-2">
+                      <div class="grid grid-cols-2 gap-2">
+                        <select class="fld text-2xs" aria-label="关联对方联系人" x-model="relForm.dst_wxid">
+                          <template x-for="c in state.contacts.filter(x => x.wxid !== orbitSelectedWxid)" :key="'rf_' + c.wxid">
+                            <option :value="c.wxid" x-text="c.label"></option>
+                          </template>
+                        </select>
+                        <select class="fld text-2xs" aria-label="关系类型" x-model="relForm.relation_kind">
+                          <option value="mutual_friend">共同好友</option>
+                          <option value="introduced_by">由 TA 介绍</option>
+                          <option value="colleague">同事同圈</option>
+                          <option value="family">家人亲友</option>
+                          <option value="same_circle">同圈层</option>
+                          <option value="do_not_leak">防漏嘴隔离</option>
+                        </select>
+                      </div>
+                      <input type="text" class="fld text-2xs" aria-label="关系备注或禁忌话题" x-model="relForm.note" placeholder="备注（如 别在老周面前提她想跳槽）"/>
+                      <div class="flex items-center justify-between gap-2">
+                        <label class="flex items-center gap-1.5 text-2xs text-down cursor-pointer">
+                          <input type="checkbox" x-model="relForm.do_not_leak"/>
+                          <span>开启防漏嘴红线警示</span>
+                        </label>
+                        <button class="b b-xs b-pri" @click="saveRelation()" :disabled="busyRelation">保存连线</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 风格棱镜 -->
+                <div class="pnl">
+                  <div class="px-3 py-2 border-b border-line flex items-center justify-between">
+                    <span class="sub-t">风格棱镜 (Tone Mirror)</span>
+                    <span class="chip chip-acc" x-text="'偏好档位：' + tierLabel(toneMirror?.preferred_tier)"></span>
+                  </div>
+                  <div class="p-3 space-y-3 text-xs" x-show="toneMirror">
+                    <div class="flex flex-wrap gap-1.5">
+                      <template x-for="(tg, tgi) in (toneMirror?.contact_voice?.style_tags || [])" :key="'vt_' + tgi">
+                        <span class="chip chip-acc" x-text="tg"></span>
+                      </template>
+                      <span class="chip mono" x-text="'我均 ' + (toneMirror?.contact_voice?.avg_len || 0) + ' 字 vs 全局 ' + (toneMirror?.global_voice?.avg_len || 0) + ' 字'"></span>
+                    </div>
+                    <div class="space-y-1.5 text-2xs">
+                      <div class="flex items-center gap-2">
+                        <span class="w-14 text-t3">笑梗率</span>
+                        <div class="bar flex-1 bar-ok"><i :style="'width:' + Math.min(100, Math.round((toneMirror?.contact_voice?.laughter_rate || 0) * 100)) + '%'"></i></div>
+                        <span class="mono w-9 text-right" x-text="Math.round((toneMirror?.contact_voice?.laughter_rate || 0) * 100) + '%'"></span>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span class="w-14 text-t3">温暖率</span>
+                        <div class="bar flex-1"><i :style="'width:' + Math.min(100, Math.round((toneMirror?.contact_voice?.warmth_rate || 0) * 100)) + '%'"></i></div>
+                        <span class="mono w-9 text-right" x-text="Math.round((toneMirror?.contact_voice?.warmth_rate || 0) * 100) + '%'"></span>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span class="w-14 text-t3">感叹率</span>
+                        <div class="bar flex-1 bar-warn"><i :style="'width:' + Math.min(100, Math.round((toneMirror?.contact_voice?.exclaim_rate || 0) * 100)) + '%'"></i></div>
+                        <span class="mono w-9 text-right" x-text="Math.round((toneMirror?.contact_voice?.exclaim_rate || 0) * 100) + '%'"></span>
+                      </div>
+                    </div>
+                    <div class="text-2xs text-t2 leading-relaxed" x-text="(toneMirror?.insights || []).join('；')"></div>
+
+                    <!-- 三档变体 + 改写学习 -->
+                    <div class="pt-2 border-t border-line space-y-2">
+                      <div class="flex items-center gap-1.5">
+                        <input type="text" class="fld text-2xs flex-1" aria-label="输入话题或对方消息"
+                               x-model="toneTopic"
+                               @keydown.enter.prevent="genToneVariants()"
+                               placeholder="输入对方来信，生成三档草稿…"/>
+                        <button class="b b-xs b-pri shrink-0" @click="genToneVariants()" :disabled="busyTone">生成</button>
+                      </div>
+                      <template x-if="toneVariants">
+                        <div class="space-y-1.5">
+                          <template x-for="(w, wi) in (toneVariants.do_not_leak_warnings || [])" :key="'tw_' + wi">
+                            <div class="rounded border border-down/45 bg-down/10 px-2 py-1 text-2xs text-down" x-text="w"></div>
+                          </template>
+                          <div class="grid grid-cols-1 gap-1.5">
+                            <template x-for="tier in ['restrained', 'playful', 'warm']" :key="'tv_' + tier">
+                              <button type="button" class="text-left rounded border p-2 transition-colors"
+                                      :class="toneEditTier === tier ? 'border-acc bg-acc/10' : 'border-line bg-bg hover:bg-hover'"
+                                      @click="pickToneVariant(tier, toneVariants.variants[tier])">
+                                <span class="chip mr-1.5" :class="toneVariants.preferred_tier === tier ? 'chip-ok' : ''" x-text="tierLabel(tier)"></span>
+                                <span class="text-xs" x-text="toneVariants.variants[tier]"></span>
+                              </button>
+                            </template>
+                          </div>
+                          <div class="flex items-center gap-1.5 pt-1">
+                            <input type="text" class="fld text-2xs flex-1" aria-label="改写定稿以学习风格" x-model="toneEditDraft" placeholder="改成你真正想发的版本，点学习记住习惯"/>
+                            <button class="b b-xs b-sec shrink-0" @click="recordToneEdit()">学习改写</button>
+                          </div>
+                        </div>
+                      </template>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 最近编年史 -->
+                <div x-show="selectedChronicle.length > 0" class="pnl">
+                  <div class="px-3 py-2 border-b border-line"><span class="sub-t">关系编年史</span></div>
+                  <div class="p-3 space-y-1.5 max-h-44 overflow-y-auto thin-scroll text-2xs">
+                    <template x-for="(ev, ei) in selectedChronicle" :key="'ch_' + ei">
+                      <div class="flex items-start justify-between gap-2 border-b border-line/40 pb-1 last:border-none">
+                        <div class="min-w-0">
+                          <span class="text-acc mr-1" x-text="ev.title"></span>
+                          <span class="text-t2 break-all" x-text="ev.detail"></span>
+                        </div>
+                        <span class="mono text-t3 shrink-0" x-text="fmtTime(ev.ts)"></span>
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <!-- 子视图 2：社交能量账本 -->
+        <div x-show="orbitSubTab==='ledger'" class="space-y-4">
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <div class="lg:col-span-7 pnl">
+              <div class="pnl-h">
+                <div>
+                  <div class="pnl-t">投入 vs 回应 四象限能量账本</div>
+                  <div class="pnl-s">X 轴为你的投入强度，Y 轴为对方回应热度与正反馈；点击散点切换下方焦点。</div>
+                </div>
+              </div>
+              <div class="pnl-b bg-bg p-3">
+                <svg viewBox="0 0 520 340" class="w-full h-auto select-none" role="img" aria-label="社交能量四象限散点图">
+                  <!-- 四象限背景 -->
+                  <rect x="48" y="30" width="222" height="134" fill="#00a8ff" fill-opacity="0.06"/>
+                  <rect x="270" y="30" width="222" height="134" fill="#0ecb81" fill-opacity="0.07"/>
+                  <rect x="48" y="164" width="222" height="134" fill="#5c5c5c" fill-opacity="0.06"/>
+                  <rect x="270" y="164" width="222" height="134" fill="#f6465d" fill-opacity="0.07"/>
+                  <!-- 十字中线与边框 -->
+                  <rect x="48" y="30" width="444" height="268" fill="none" stroke="#2a2a2a"/>
+                  <line x1="270" y1="30" x2="270" y2="298" stroke="#3a3a3a" stroke-dasharray="4 3"/>
+                  <line x1="48" y1="164" x2="492" y2="164" stroke="#3a3a3a" stroke-dasharray="4 3"/>
+                  <!-- 象限标签 -->
+                  <text x="58" y="48" fill="#00a8ff" font-size="11">对方偏热</text>
+                  <text x="482" y="48" text-anchor="end" fill="#0ecb81" font-size="11">双向滋养</text>
+                  <text x="58" y="288" fill="#8a8a8a" font-size="11">低频观察</text>
+                  <text x="482" y="288" text-anchor="end" fill="#f6465d" font-size="11">单向消耗</text>
+                  <text x="270" y="324" text-anchor="middle" fill="#8a8a8a" font-size="11">我的投入度 (0 → 100)</text>
+                  <text x="16" y="164" text-anchor="middle" fill="#8a8a8a" font-size="11" transform="rotate(-90 16 164)">对方回应度</text>
+                  <!-- 散点（原生 DOM SVG 图层） -->
+                  <g id="twin-ledger-layer" x-ref="ledgerLayer"></g>
+                </svg>
+              </div>
+            </div>
+
+            <div class="lg:col-span-5 space-y-4">
+              <div class="pnl pnl-b grid grid-cols-2 gap-2.5 text-center">
+                <div class="rounded border border-up/35 bg-up/10 p-3">
+                  <div class="text-lg font-semibold mono text-up" x-text="socialOs.ledger.quadrant_counts.mutual"></div>
+                  <div class="text-2xs text-t2">双向滋养</div>
+                </div>
+                <div class="rounded border border-acc/35 bg-acc/10 p-3">
+                  <div class="text-lg font-semibold mono text-acc" x-text="socialOs.ledger.quadrant_counts.inbound_warm"></div>
+                  <div class="text-2xs text-t2">对方偏热</div>
+                </div>
+                <div class="rounded border border-down/35 bg-down/10 p-3">
+                  <div class="text-lg font-semibold mono text-down" x-text="socialOs.ledger.quadrant_counts.drain"></div>
+                  <div class="text-2xs text-t2">单向消耗</div>
+                </div>
+                <div class="rounded border border-line bg-bg p-3">
+                  <div class="text-lg font-semibold mono text-t1" x-text="socialOs.ledger.quadrant_counts.observe"></div>
+                  <div class="text-2xs text-t2">低频观察</div>
+                </div>
+              </div>
+
+              <div class="pnl">
+                <div class="px-3 py-2 border-b border-line"><span class="sub-t">盲点体检与预警</span></div>
+                <div class="p-3 space-y-2 text-xs">
+                  <div x-show="!(socialOs.ledger.blind_spots || []).length" class="text-up text-2xs">当前未检出明显盲点（无焦虑性长回复或连续追问）。</div>
+                  <template x-for="(bs, bsi) in (socialOs.ledger.blind_spots || [])" :key="'bs_' + bsi">
+                    <div class="rounded border border-warn/40 bg-warn/10 p-2.5 space-y-0.5">
+                      <div class="font-medium text-warn" x-text="bs.title"></div>
+                      <div class="text-2xs text-t2" x-text="bs.detail"></div>
+                    </div>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pnl overflow-x-auto">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th>联系人</th>
+                  <th>象限</th>
+                  <th class="r">投入度</th>
+                  <th class="r">回应度</th>
+                  <th class="r">发出 / 收到</th>
+                  <th class="r">我均长 vs TA均长</th>
+                  <th class="r">未回主动</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template x-for="pt in (socialOs.ledger.points || [])" :key="'lt_' + pt.wxid">
+                  <tr class="cursor-pointer" @click="selectOrbitNode(pt.wxid); orbitSubTab='orbit'">
+                    <td class="font-medium" x-text="pt.label"></td>
+                    <td><span class="chip" :class="quadrantChip(pt.quadrant)" x-text="pt.quadrant_label"></span></td>
+                    <td class="r mono" x-text="pt.invest_score"></td>
+                    <td class="r mono" x-text="pt.return_score"></td>
+                    <td class="r mono text-t2" x-text="pt.outbound_total + ' / ' + pt.inbound_total"></td>
+                    <td class="r mono text-t2" x-text="pt.out_avg_len + ' vs ' + pt.in_avg_len"></td>
+                    <td class="r mono" :class="pt.unanswered_proactive >= 2 ? 'text-down' : 'text-t2'" x-text="pt.unanswered_proactive"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
 
       <!-- ================= VIEW: 模型与中转站路由池 ================= -->
       <section x-show="view==='providers'" class="space-y-4 max-w-[1200px] mx-auto">

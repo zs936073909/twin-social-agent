@@ -22,6 +22,7 @@ from twin.storage.secrets import (
     decrypt_secret,
     encrypt_secret,
 )
+from twin.storage.social_os import SocialOSMixin
 
 log = logging.getLogger("twin.store")
 
@@ -35,7 +36,7 @@ __all__ = [
 ]
 
 
-class Store(ProvidersMixin, ContactsMixin, MessagesMixin, MediaCatalogMixin, AuditMixin):
+class Store(ProvidersMixin, ContactsMixin, MessagesMixin, MediaCatalogMixin, AuditMixin, SocialOSMixin):
     """线程安全且支持跨进程 WAL/busy_timeout 的统一存储门面。"""
 
     def __init__(self, db_path: Path | None = None, facts_path: Path | None = None):

@@ -1,9 +1,10 @@
 import { createApiClient } from './api.js';
+import { createSocialOsSlice } from './social_os.js?v=2.1';
 import { fmtTime, fmtNum, playChime, pushBrowserNotification, relationLabel } from './utils.js';
 
 function twinApp() {
   let _client = null;
-  return {
+  const baseApp = {
     /* ---------------- 运行态 ---------------- */
     token: '',
     booting: true,
@@ -396,7 +397,8 @@ function twinApp() {
           if (!st.readiness.llm_ready) this.view = 'providers';
           else if (!st.readiness.persona_ready) this.view = 'persona';
           else if (!st.readiness.photos_ready) this.view = 'photos';
-          else this.view = 'chat';
+          else this.view = 'command';
+          this.loadSocialOs(true);
         }
         if (st.contacts.length && (!this.curWxid || !st.contacts.some(c => c.wxid === this.curWxid))) {
           this.selectContact(this.sortedContacts[0].wxid);
@@ -1516,6 +1518,8 @@ function twinApp() {
       }
     },
   };
+  Object.defineProperties(baseApp, Object.getOwnPropertyDescriptors(createSocialOsSlice()));
+  return baseApp;
 }
 
 window.twinApp = twinApp;

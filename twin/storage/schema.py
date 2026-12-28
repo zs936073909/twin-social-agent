@@ -247,6 +247,71 @@ CREATE TABLE IF NOT EXISTS turn_outcomes (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turn_outcomes_wxid_ts ON turn_outcomes(wxid, sent_ts DESC);
+
+-- Twin v2 Personal Social OS 核心表
+CREATE TABLE IF NOT EXISTS social_drops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    wxid TEXT DEFAULT '',
+    source_scene TEXT DEFAULT 'note',      -- wechat | douyin | xiaohongshu | qq | bilibili | offline | note
+    raw_text TEXT NOT NULL,
+    extracted_url TEXT DEFAULT '',
+    parsed_summary TEXT DEFAULT '',
+    parsed_facts_json TEXT DEFAULT '[]',
+    parsed_loops_json TEXT DEFAULT '[]',
+    parsed_relations_json TEXT DEFAULT '[]',
+    parsed_tags_json TEXT DEFAULT '[]',
+    status TEXT DEFAULT 'pending',         -- pending | applied | dismissed
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_social_drops_status_ts ON social_drops(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ammo_library (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    url TEXT DEFAULT '',
+    source_platform TEXT DEFAULT 'note',   -- douyin | xiaohongshu | bilibili | wechat | note | photo
+    summary TEXT DEFAULT '',
+    tags_json TEXT DEFAULT '[]',
+    vibe TEXT DEFAULT 'casual',            -- humorous | warm | insight | aesthetic | casual
+    used_count INTEGER DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ammo_library_ts ON ammo_library(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ammo_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ammo_id INTEGER NOT NULL,
+    wxid TEXT NOT NULL,
+    caption TEXT DEFAULT '',
+    sent_at REAL NOT NULL,
+    FOREIGN KEY (ammo_id) REFERENCES ammo_library(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ammo_usage_wxid ON ammo_usage(wxid, ammo_id);
+
+CREATE TABLE IF NOT EXISTS person_relations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_wxid TEXT NOT NULL,
+    dst_wxid TEXT NOT NULL,
+    relation_kind TEXT DEFAULT 'mutual_friend', -- introduced_by | colleague | mutual_friend | family | same_circle | do_not_leak
+    note TEXT DEFAULT '',
+    do_not_leak INTEGER DEFAULT 0,
+    created_at REAL NOT NULL,
+    UNIQUE(src_wxid, dst_wxid, relation_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_person_relations_src ON person_relations(src_wxid);
+CREATE INDEX IF NOT EXISTS idx_person_relations_dst ON person_relations(dst_wxid);
+
+CREATE TABLE IF NOT EXISTS tone_edits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    wxid TEXT NOT NULL,
+    style_tier TEXT DEFAULT 'playful',     -- restrained | playful | warm
+    original_draft TEXT NOT NULL,
+    final_text TEXT NOT NULL,
+    diff_summary TEXT DEFAULT '',
+    len_delta INTEGER DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tone_edits_wxid_ts ON tone_edits(wxid, created_at DESC);
 """
 
 MIGRATE_CONTACT_COLS: dict[str, str] = {
