@@ -29,7 +29,7 @@ flowchart LR
     ENG <--> RAG["Hybrid Distillation RAG<br/>10部心理学与追女书库 + 512d BGE + LLM炼丹炉"]
     ENG <--> GW["Multi-Relay LLM Gateway<br/>单源多选批量入池 + 分级熔断 + 真探活"]
     ENG <--> DB[("Shared SQLite<br/>twin.sqlite3")]
-    ENG <--> UI["Zero-Build Desktop WebUI<br/>Tailwind + daisyUI + Alpine + SVG五维雷达"]
+    ENG <--> UI["Zero-Build Desktop WebUI<br/>Tailwind + Alpine + SVG五维雷达"]
     AGENT["外部 Frontier Agent<br/>(Claude / Gemini / Cursor / Codex)"] <-->|"Plan B MCP v0.5.0<br/>零外部API Key · 实时热整改方案A"| MCP["11-Tool Native MCP Bridge"]
     MCP <-->|"HTTP /api/agent/inspect & tune<br/>零重启实时个性化整改"| UI
     MCP <--> DB
@@ -89,6 +89,15 @@ flowchart LR
 - **自动模式**：需显式开启，开启后到点自主发送、不再向本人询问。
 - **与同类项目的差异**：本项目的「读取对话 → 分析 → 草稿 → 本人确认」思路与 [狗头军师](https://github.com/shengjidaguai-china/goutoujunshi) / [狗头军师 Chat](https://github.com/shengjidaguai-china/goutoujunshi-chat) 同源；Twin 的增量在于确定性量化情感遥测（RI / LSS / CWI / IB / 五维雷达）、10 本书本地 BGE 向量 RAG、多供应商故障转移路由，以及可供外部 Agent 实时巡检与热整改的原生 MCP 桥接。
 
+### 6. Personal Social OS 双核工作台（v2 新增）
+围绕「个人社交操作系统」新增 **参谋室** 与 **星盘与棱镜** 两大主工作区（与微信聊天引擎共享同一本地 SQLite，无 LLM 时亦可离线确定性运行）：
+- **每日 1 分钟社交晨报 + AI 参谋对话口**：聚合待拍板提醒、待落库投喂、到期开环与静默 14 天+ 联系人；支持点名提问与多轮追问，出站前自动经隐私脱敏与 `<untrusted_data>` 隔离。
+- **万能投喂箱（Drop Box）**：随手粘贴抖音 / 小红书 / B站 / QQ / 微信链接或线下备忘（`Ctrl+Enter` 快捷提交），自动识别平台、提取事实偏好、解析中文相对日期（明天 / 下周四 / M月D日）生成开环，并自动捕捉「防漏嘴」关系线索一键落库。
+- **私人社交弹药库（Ammo Library）**：按联系人兴趣/开环/关系氛围推荐 Top-3 未使用素材与贴合口吻的附言，支持关键词检索、平台筛选、一键复制与已用去重。
+- **同心圆社交星盘 & 1-hop 防漏嘴隔离墙**：按恋爱/朋友/工作/家人 4 象限分扇区、按热度与近度分同心环（纯原生 SVG 零依赖）；开启「防漏嘴红线」后，不仅在星盘与聊天工作台高亮警示，更会在微信草稿生成与确认发送前由硬闸门自动拦截隔离对象与禁忌话题。
+- **风格棱镜（Tone Mirror）**：对比你对单个联系人 vs 对方 vs 全局的语气指纹，一键生成「克制 / 调侃 / 温暖」三档草稿；你在聊天工作台微调草稿后发送，系统会自动记录改写偏好并反向注入后续回复提示词。
+- **四象限社交能量账本**：可视化呈现「双向滋养 / 对方偏热 / 单向消耗 / 低频观察」投入产出散点，自动检出焦虑性长回复、连续追问未回等盲点。
+
 ---
 
 ## 快速开始（一分钟上手）
@@ -110,7 +119,7 @@ cd twin-social-agent
 1. **① 模型与中转站**：添加至少 1 个模型/中转站并通过真连通检测；
 2. **② 我的人格与事实库**：填写你的真实城市、职业、性格底色与兴趣（自动提取你的真实微信语言指纹）；
 3. **③ 真实照片与即时生图**：逐张标注上传你的日常美食/风景照，或保存按需即时生图偏好；
-4. **④ 多线聊天工作台 / 📊 高维战略总览**：点击「+ 添加微信好友」从近 30 天热聊中选择对象即可开始！
+4. **④ 参谋室 / 星盘与棱镜 / 多线聊天工作台**：准入达标后默认进入 **参谋室**（每日晨报 + 万能投喂箱 + 弹药库 + AI 参谋），也可切换至 **多线聊天工作台** 点击「+ 添加微信好友」从近 30 天热聊中选择对象即可开始！
 
 ### 3. 方案 B 接入（纯原生零-API Agent MCP）
 在 Claude Desktop / Cursor / Codex / Antigravity 的 MCP 配置中加入（或在方案 A「⚡ Agent MCP」页一键复制）：
@@ -138,7 +147,7 @@ cd twin-social-agent
 
 - **本地隐私优先**：所有聊天记录、SQLite 数据库、密钥与个人照片均仅保存在你本机磁盘，`.gitignore` 已默认强隔离一切敏感数据，绝不上传任何第三方统计服务器。
 - **正向情感伦理边界**：本项目明确反对并剔除了任何精神打压、冷暴力、情感虐待、虚假人设欺骗与强行骚扰；内置「明确拒绝立即 0 调用停机」「线下见面与关系确认交由本人拍板」硬锁，倡导真诚、松弛、边界清晰、双向互惠的亲密关系沟通。
-- **致谢开源生态**：微信底层能力基于 [wechatauto-replica](vendor/wechatauto_fork/LICENSE) 本地分支改进；本地语义向量基于 `BAAI/bge-small-zh-v1.5`；零构建界面采用 `Tailwind CSS`、`daisyUI`、`Alpine.js` 与 `bigger-picture`。
+- **致谢开源生态**：微信底层能力基于 [wechatauto-replica](vendor/wechatauto_fork/LICENSE) 本地分支改进；本地语义向量基于 `BAAI/bge-small-zh-v1.5`；零构建界面采用 `Tailwind CSS`、`Alpine.js` 与 `bigger-picture`。
 
 ## 贡献与参与
 

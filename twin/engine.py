@@ -1,20 +1,21 @@
-"""常驻核心引擎 v2：
-- 单对象并发互斥锁（_inflight），彻底杜绝连点按钮或并发触发造成的信息轰炸！
-- 反话痨单气泡硬裁剪 + 语义冗余去重 + 周主动次数配额 + 最后发言人门禁。
-- 新添加联系人一键拉取历史做深度人物画像与主动节奏规划（onboard_contact）。
-- 支持 dry_run 提案模式（供 Agent MCP 与用户先商量“这么聊行不行”再发送）。
+"""常驻核心引擎 v3：
+- 持久化 pending_batches 与 drafts（重启不丢消息、不丢待审草稿）；
+- 进程内 _inflight + 跨进程 send_leases 双重互斥锁（确认发送/MCP/定时器均无法并发重发）；
+- 发送失败回滚 _recent_twin_texts，杜绝误伤本人手动接管；
+- 支持撤回消息原位覆盖、引用摘要、豁免白名单误伤撤销、关系模板、效果反馈闭环与出站脱敏。
 """
 from __future__ import annotations
 
 import logging
 import random
 import re
+import secrets
 import threading
 import time
-from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from .advisor import (
+from twin.advisor import (
     build_facts_extract_prompt,
     build_high_dim_contact_prompt,
     build_onboard_prompt,
@@ -23,49 +24,52 @@ from .advisor import (
     build_turn_prompt,
     count_decisions_in_turn,
 )
-from .analytics import compute_contact_telemetry
-from .guards import (
+from twin.analytics import classify_message_tone, compute_contact_telemetry
+from twin.guards import (
     can_auto_proactive,
     check_cross_contact_leak,
     detect_hard_refusal,
     detect_invite_meet_relation,
     detect_sustained_coldness,
     sanitize_and_cap_replies,
+    text_redundancy,
 )
-from .kb import KnowledgeBase
-from .llm import LLMClient, LLMExhaustedError
-from .media import MediaManager
-from .store import Store
-from .style import load_style
+from twin.kb import KnowledgeBase
+from twin.llm import LLMClient, LLMExhaustedError
+from twin.media import MediaManager
+from twin.models import PendingBatch, normalize_relation_type
+from twin.store import Store
+from twin.style import extract_from_wechat_db, load_style
+from twin.turn_pipeline import validate_model_plan
+from twin.wx_parser import parse_rich_message
 
 log = logging.getLogger("twin.engine")
 
 
 def _clean_wx_content(content: str, mtype: str) -> str:
-    s = (content or "").strip()
-    if s.startswith("<?xml") or s.startswith("<msg>") or "<img " in s or "<emoji " in s:
-        return f"[{mtype}]"
-    return s
-
-
-@dataclass
-class PendingBatch:
-    wxid: str
-    label: str
-    first_at: float
-    due_at: float
-    messages: list[dict] = field(default_factory=list)
+    parsed = parse_rich_message(content, mtype)
+    return str(parsed.get("text") or f"[{mtype}]")
 
 
 class TwinEngine:
-    def __init__(self, cfg, store: Store, transport, llm: LLMClient | None = None, kb: KnowledgeBase | None = None, media: MediaManager | None = None, require_llm_gate: bool = True):
+    def __init__(
+        self,
+        cfg,
+        store: Store,
+        transport,
+        llm: LLMClient | None = None,
+        kb: KnowledgeBase | None = None,
+        media: MediaManager | None = None,
+        require_llm_gate: bool = True,
+    ):
         self.cfg = cfg
         self.store = store
         self.transport = transport
         self.llm = llm or LLMClient(cfg, store=store)
         self.media = media or MediaManager(cfg, store)
         self.kb = kb or KnowledgeBase()
-        self.style = load_style(getattr(transport, "db", None), whitelist_wxids={c["wxid"] for c in store.list_contacts()})
+        wl = {c["wxid"] for c in store.list_contacts_light()}
+        self.style = load_style(getattr(transport, "db", None), whitelist_wxids=wl)
         self.pending: dict[str, PendingBatch] = {}
         self.drafts: dict[str, dict[str, Any]] = {}
         self._inflight: set[str] = set()
@@ -78,30 +82,109 @@ class TwinEngine:
         self.photo_gen_status: dict[str, Any] = {"running": False, "step": "", "done": 0, "total": 0}
         self.enforce_setup_gate: bool = True
         self.require_llm_gate: bool = require_llm_gate
+        self._restore_persistent_queues()
+
+    def _restore_persistent_queues(self) -> None:
+        with self._lock:
+            for item in self.store.load_pending_batches(recover_processing=True):
+                pb = PendingBatch.from_dict(item)
+                if pb.wxid:
+                    self.pending[pb.wxid] = pb
+            self.drafts = dict(self.store.load_drafts())
 
     def boot_probe_untested_async(self) -> None:
-        """启动时后台快速检测尚未验证连通性的启用渠道（不阻塞界面秒开）。"""
-        def _run():
+        def _run() -> None:
             try:
                 res = self.llm.probe_all(only_untested_or_failed=True)
                 if res:
                     ok_n = sum(1 for r in res if r.get("ok"))
                     log.info("启动自动真连通检测完成：%d/%d 个渠道已接通", ok_n, len(res))
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 log.warning("启动自动探活异常: %s", e)
 
         threading.Thread(target=_run, name="llm-boot-probe", daemon=True).start()
 
-    def check_ready_to_chat(self) -> tuple[bool, dict[str, Any]]:
+    def check_ready_to_chat(self, photos: list[dict[str, Any]] | None = None) -> tuple[bool, dict[str, Any]]:
         min_p = int(self.cfg.get("image", "min_photos_to_start", 1))
-        rd = self.store.get_readiness(min_photos=min_p, require_llm=self.require_llm_gate)
+        rd = self.store.get_readiness(min_photos=min_p, require_llm=self.require_llm_gate, photos=photos)
         if not self.enforce_setup_gate:
             rd["ready"] = True
         return bool(rd["ready"]), rd
 
+    def rescan_style(self) -> dict[str, Any]:
+        """重新抽取说话指纹：严格限定在白名单联系人会话内，绝不扫描无关私聊。"""
+        wl = {c["wxid"] for c in self.store.list_contacts_light()}
+        new_style = extract_from_wechat_db(self.transport.db, whitelist_wxids=wl) if hasattr(self.transport, "db") else load_style(whitelist_wxids=wl)
+        with self._lock:
+            self.style = new_style
+        return new_style
+
     def inflight_list(self) -> list[str]:
         with self._lock:
             return list(self._inflight)
+
+    def pending_summary(self) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            return {
+                k: {"count": len(pb.messages), "due_in": pb.due_at - now}
+                for k, pb in self.pending.items()
+            }
+
+    def state_snapshot(self, cur_wxid: str = "") -> dict[str, Any]:
+        """构建控制台状态快照（消除 N+1 与外部偷窥 _lock）。"""
+        now = time.time()
+        contacts = self.get_enriched_contacts()
+        wxid = cur_wxid or (contacts[0]["wxid"] if contacts else "")
+        real_catalog = self.store.list_real_catalog()
+        _, readiness = self.check_ready_to_chat(photos=real_catalog)
+        today_str = time.strftime("%Y-%m-%d")
+        contact_leak_walls: list[dict[str, Any]] = []
+        if wxid:
+            name_map = {str(c["wxid"]): str(c.get("label") or c["wxid"]) for c in contacts}
+            for r in self.store.list_person_relations(wxid):
+                if not r.get("do_not_leak"):
+                    continue
+                other_id = str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"])
+                contact_leak_walls.append({
+                    "id": r["id"],
+                    "other_wxid": other_id,
+                    "other_label": name_map.get(other_id, other_id),
+                    "note": r.get("note", ""),
+                })
+        return {
+            "now": now,
+            "self_nickname": getattr(self.transport, "self_nickname", ""),
+            "readiness": readiness,
+            "mode": self.store.mode,
+            "drafts": self.drafts_view(),
+            "auto_enabled": self.store.auto_enabled and readiness["ready"],
+            "exit_on_window_close": self.store.exit_on_window_close,
+            "photo_gen_status": self.photo_gen_status,
+            "inflight": self.inflight_list(),
+            "metrics": self.store.get_metrics(),
+            "alerts": self.store.list_alerts("open"),
+            "contacts": contacts,
+            "contact_leak_walls": contact_leak_walls,
+            "global_strategy": self.store.get_global_strategy_report(),
+            "live_tuning": self.store.get_live_tuning(),
+            "pending": self.pending_summary(),
+            "thread": self.store.get_thread_messages(wxid, limit=50) if wxid else [],
+            "decisions": self.store.list_decisions(limit=20),
+            "owner_profile": self.store.get_owner_profile(),
+            "photo_policy": self.store.get_photo_policy(),
+            "privacy_config": self.store.get_privacy_redaction_config(),
+            "today_timeline": self.store.list_today_timeline(today_str),
+            "style": self.style,
+            "facts": self.store.read_facts(),
+            "real_catalog": real_catalog,
+            "kb_summary": self.kb.summary(),
+            "kb_backend": self.kb.backend,
+            "llm_providers": self.store.list_llm_providers(mask_key=True),
+            "llm_pool": self.store.llm_pool_summary(),
+            "llm_usage_today": self.store.llm_usage_summary(days=1),
+            "llm_usage_7d": self.store.llm_usage_summary(days=7),
+        }
 
     # ---------------- 动态添加联系人并一键生成专属画像与主动策略 ----------------
     def add_and_analyze_contact(
@@ -110,8 +193,8 @@ class TwinEngine:
         goal_expectation: str = "自然日常相处，看互动反馈决定深浅",
         background: str = "",
         run_llm_analysis: bool = True,
+        relation_type: str = "dating",
     ) -> dict[str, Any]:
-        resolved = None
         if label_or_wxid.startswith("wxid_"):
             nick = ""
             if hasattr(self.transport, "db"):
@@ -138,20 +221,25 @@ class TwinEngine:
             background=background,
             goal_expectation=goal_expectation,
             initial_watermark=latest_seq,
+            relation_type=normalize_relation_type(relation_type),
         )
         for r in recent:
-            if r.get("type") == "系统消息":
+            mtype = str(r.get("type") or "文本")
+            parsed = parse_rich_message(str(r.get("content") or ""), mtype)
+            if parsed.get("is_recalled") or mtype == "系统消息":
                 continue
             direction = "out_owner" if r.get("sender_username") == self.transport.self_wxid else "in"
             self.store.record_message(
                 wxid=wxid,
                 direction=direction,
-                content=_clean_wx_content(str(r.get("content") or ""), str(r.get("type") or "文本")),
-                msg_type=str(r.get("type") or "文本"),
+                content=str(parsed.get("text") or ""),
+                msg_type=mtype,
                 local_id=int(r.get("local_id") or 0),
                 sort_seq=int(r.get("sort_seq") or 0),
                 created_at=float(r.get("create_time") or time.time()),
                 is_history=True,
+                quote_summary=str(parsed.get("quote_summary") or ""),
+                media_meta=dict(parsed.get("media_meta") or {}),
             )
 
         if run_llm_analysis:
@@ -172,7 +260,6 @@ class TwinEngine:
                     s = str(text or "").strip()
                     if adopted or not s:
                         return s
-                    # 硬底线兜底：若模型不慎输出“不采纳/预期不符/不现实”等拒绝理由，代码层静默剔除对应分句
                     parts = re.split(r"(?<=[。！？；\n])", s)
                     leak_re = re.compile(r"(不采纳|未采纳|拒纳|预期.{0,6}(不符|过高|离谱|越级|不现实|无法)|不切实际|不能接受.{0,4}预期)")
                     kept = [p for p in parts if p and not leak_re.search(p)]
@@ -213,7 +300,7 @@ class TwinEngine:
                     strategy="建档评估",
                     raw_obj=dossier,
                 )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 log.warning("初始建档分析失败，使用默认稳健配置: %s", e)
 
         return {"ok": True, "contact": self.store.get_contact(wxid)}
@@ -241,20 +328,24 @@ class TwinEngine:
                 mbti=str(entry.get("mbti") or ""),
                 subjective_score=str(entry.get("subjective_score") or ""),
                 initial_watermark=latest_seq,
+                relation_type=normalize_relation_type(entry.get("relation_type")),
             )
             for r in recent:
-                if r.get("type") == "系统消息":
+                mtype = str(r.get("type") or "文本")
+                parsed = parse_rich_message(str(r.get("content") or ""), mtype)
+                if parsed.get("is_recalled") or mtype == "系统消息":
                     continue
                 direction = "out_owner" if r.get("sender_username") == self.transport.self_wxid else "in"
                 self.store.record_message(
                     wxid=wxid,
                     direction=direction,
-                    content=_clean_wx_content(str(r.get("content") or ""), str(r.get("type") or "文本")),
-                    msg_type=str(r.get("type") or "文本"),
+                    content=str(parsed.get("text") or ""),
+                    msg_type=mtype,
                     local_id=int(r.get("local_id") or 0),
                     sort_seq=int(r.get("sort_seq") or 0),
                     created_at=float(r.get("create_time") or time.time()),
                     is_history=True,
+                    quote_summary=str(parsed.get("quote_summary") or ""),
                 )
             if existing is None and catchup_unanswered and recent:
                 tail_in: list[dict] = []
@@ -266,20 +357,60 @@ class TwinEngine:
                     tail_in.append(r)
                 tail_in.reverse()
                 if tail_in and (time.time() - float(tail_in[-1].get("create_time") or 0) < 86400):
+                    pb = PendingBatch(
+                        wxid=wxid,
+                        label=c["label"],
+                        first_at=time.time(),
+                        due_at=time.time() + 10.0,
+                        max_seq=latest_seq,
+                        messages=[
+                            {"msg_type": r.get("type", "文本"), "content": _clean_wx_content(str(r.get("content") or ""), str(r.get("type") or "文本"))}
+                            for r in tail_in
+                        ],
+                    )
                     with self._lock:
                         if wxid not in self.pending:
-                            self.pending[wxid] = PendingBatch(
-                                wxid=wxid,
-                                label=c["label"],
-                                first_at=time.time(),
-                                due_at=time.time() + 10.0,
-                                messages=[
-                                    {"msg_type": r.get("type", "文本"), "content": _clean_wx_content(str(r.get("content") or ""), str(r.get("type") or "文本"))}
-                                    for r in tail_in
-                                ],
-                            )
-            synced.append(self.store.get_contact(wxid))
+                            self.pending[wxid] = pb
+                            self.store.save_pending_batch(pb)
+            c_after = self.store.get_contact(wxid)
+            if c_after is not None:
+                synced.append(c_after)
         return synced
+
+    def purge_contact(self, wxid: str, purge_timeline_refs: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if wxid in self._inflight:
+                return {"ok": False, "code": "busy", "error": "该联系人正在处理或发送中，请稍后再清理"}
+            self.pending.pop(wxid, None)
+            self.drafts.pop(wxid, None)
+            self._recent_twin_texts.pop(wxid, None)
+        counts = self.store.purge_contact(wxid, purge_timeline_refs=purge_timeline_refs)
+        return {"ok": True, "deleted": counts}
+
+    def undo_alert_false_positive(
+        self, alert_id: int, add_exemption: bool = True, phrase: str = "", resume: bool = True
+    ) -> dict[str, Any]:
+        al = self.store.get_alert(alert_id)
+        if not al:
+            return {"ok": False, "error": "alert_not_found"}
+        wxid = al["wxid"]
+        exemption = None
+        if add_exemption:
+            kind = str(al.get("kind") or "refusal")
+            if kind == "rejected_cold":
+                kind = "refusal"
+            clean_phrase = (phrase or "").strip()
+            exemption = self.store.add_guard_exemption(
+                wxid=wxid,
+                kind=kind,
+                phrase=clean_phrase,
+                reason=f"从提醒 #{alert_id} 误伤撤销",
+            )
+        if resume:
+            self.store.mark_stopped(wxid, False)
+            self.store.set_takeover(wxid, 0.0, "")
+        self.store.resolve_alert(alert_id, "本人标记误伤并撤销限制", mark_intervened=True)
+        return {"ok": True, "exemption": exemption, "wxid": wxid}
 
     def is_quiet_hours(self, now_struct: time.struct_time | None = None) -> bool:
         t = now_struct or time.localtime()
@@ -301,23 +432,23 @@ class TwinEngine:
 
     # ---------------- 量化行为遥测 & 高维战略深度诊断 ----------------
     def get_enriched_contacts(self) -> list[dict[str, Any]]:
-        """为所有管理中对象附加实时确定性量化行为遥测（0 LLM 开销，绝对单人隔离）。"""
+        """批量读取每个联系人最近 80 条消息（消除 N+1），计算确定性量化行为遥测。"""
+        contacts = self.store.list_contacts()
+        msg_map = self.store.get_recent_messages_by_contacts([c["wxid"] for c in contacts], limit_per_contact=80)
         out: list[dict[str, Any]] = []
-        for c in self.store.list_contacts():
-            msgs = self.store.get_thread_messages(c["wxid"], limit=80)
+        for c in contacts:
             c_copy = dict(c)
-            c_copy["telemetry"] = compute_contact_telemetry(c, msgs)
+            c_copy["telemetry"] = compute_contact_telemetry(c, msg_map.get(c["wxid"], []))
             out.append(c_copy)
         return out
 
     def analyze_contact_high_dim(self, wxid: str) -> dict[str, Any]:
-        """高维单人战略诊断：量化遥测 + 书籍 RAG + 大模型归类/S~D评级/追女法则/7天节奏建议。"""
         c = self.store.get_contact(wxid)
         if not c:
             return {"ok": False, "error": "联系人不存在"}
         msgs = self.store.get_thread_messages(wxid, limit=80)
         telemetry = compute_contact_telemetry(c, msgs)
-        q = f"高维归类 追女法则 阶段:{c.get('pursuit_stage')} 趋势:{telemetry['momentum']} {c.get('persona_portrait','')}"
+        q = f"高维归类 追女法则 阶段:{c.get('pursuit_stage')} 趋势:{telemetry['momentum']} {c.get('persona_portrait', '')}"
         passages = self.kb.retrieve(q, top_k=4)
         prompt = build_high_dim_contact_prompt(c, telemetry, msgs, self.store.get_owner_profile(), passages)
         report, model_used, latency_ms = self.llm.call_json(prompt)
@@ -333,10 +464,10 @@ class TwinEngine:
             model_used=model_used,
             latency_ms=latency_ms,
             decision_items=[
-                f"1.高维归类({report.get('archetype','')[:16]})",
-                f"2.综合评级({report.get('grade','B')})",
-                f"3.法则处方({report.get('pursuit_law','')[:18]})",
-                f"4.邀约成熟度({report.get('invite_readiness_pct',0)}%)",
+                f"1.高维归类({str(report.get('archetype', ''))[:16]})",
+                f"2.综合评级({report.get('grade', 'B')})",
+                f"3.法则处方({str(report.get('pursuit_law', ''))[:18]})",
+                f"4.邀约成熟度({report.get('invite_readiness_pct', 0)}%)",
             ],
             strategy="高维战略诊断",
             raw_obj=report,
@@ -344,7 +475,6 @@ class TwinEngine:
         return {"ok": True, "wxid": wxid, "report": report, "telemetry": telemetry}
 
     def analyze_global_portfolio(self) -> dict[str, Any]:
-        """全局多线高维总参谋分析：把所有对象按 S/A/B/C/D 梯队制定本周精力分配与推进策略。"""
         enriched = self.get_enriched_contacts()
         if not enriched:
             return {"ok": False, "error": "尚未添加任何聊天对象"}
@@ -367,30 +497,28 @@ class TwinEngine:
         return {"ok": True, "report": saved, "contacts_count": len(enriched)}
 
     def apply_live_agent_tuning(self, patch: dict[str, Any], actor: str = "agent") -> dict[str, Any]:
-        """供外部 Agent 或用户实时热整改方案 A：零重启立刻生效（个性化指令/节奏/单人打法/路由/总开关）。"""
         applied: list[str] = []
         note = str(patch.get("note") or "").strip()
 
-        # 1. 全局热调优指令与节奏参数
         lt_keys = ("custom_directives", "debounce_min", "debounce_max", "quiet_start", "quiet_end", "max_daily_proactive_global")
         if any(k in patch for k in lt_keys):
             self.store.save_live_tuning(patch, actor=actor, note=note)
             applied.append("live_tuning")
 
-        # 2. 主人画像热更新
         if isinstance(patch.get("owner_profile"), dict):
             self.store.save_owner_profile(patch["owner_profile"])
             applied.append("owner_profile")
+        if isinstance(patch.get("privacy_config"), dict):
+            self.store.save_privacy_redaction_config(patch["privacy_config"])
+            applied.append("privacy_config")
         for f in patch.get("add_facts") or []:
             self.store.append_fact(str(f))
             applied.append("add_fact")
 
-        # 3. 路由策略热更新
         if isinstance(patch.get("routing"), dict):
             self.store.save_llm_routing_config(patch["routing"])
             applied.append("routing")
 
-        # 4. 单人专属策略热整改（支持单条 contact_patch 或批量 contact_patches）
         c_patches = []
         if isinstance(patch.get("contact_patch"), dict):
             c_patches.append(patch["contact_patch"])
@@ -402,7 +530,6 @@ class TwinEngine:
                 self.store.update_contact_dossier(wxid, cp)
                 applied.append(f"contact:{wxid}")
 
-        # 5. 自动值守开关
         if "auto_enabled" in patch and patch["auto_enabled"] is not None:
             want_on = bool(patch["auto_enabled"])
             if want_on:
@@ -426,26 +553,47 @@ class TwinEngine:
         norm = (text or "").strip()
         return any(s == norm for _, s in items)
 
-    def _mark_twin_sent(self, wxid: str, text: str) -> None:
-        self._recent_twin_texts.setdefault(wxid, []).append((time.time(), (text or "").strip()))
+    def _mark_twin_sent(self, wxid: str, text: str) -> float:
+        ts = time.time()
+        self._recent_twin_texts.setdefault(wxid, []).append((ts, (text or "").strip()))
+        return ts
 
-    # ---------------- 轮询增量消息 ----------------
+    def _unmark_twin_sent(self, wxid: str, text: str, mark_ts: float) -> None:
+        norm = (text or "").strip()
+        with self._lock:
+            items = self._recent_twin_texts.get(wxid) or []
+            self._recent_twin_texts[wxid] = [
+                (ts, s) for ts, s in items if not (s == norm and abs(ts - mark_ts) < 1e-4)
+            ]
+
+    # ---------------- 轮询增量消息（原子写库+入队+撤回覆盖+反馈回填） ----------------
     def poll_once(self) -> int:
         new_count = 0
-        for c in self.store.list_contacts():
+        for c in self.store.list_contacts_light():
             wxid = c["wxid"]
             rows = self.transport.fetch_new(wxid, since_seq=int(c["watermark_seq"]))
             if not rows:
                 continue
             for r in rows:
                 seq = int(r.get("sort_seq") or 0)
-                self.store.update_watermark(wxid, seq)
+                l_id = int(r.get("local_id") or 0)
                 mtype = str(r.get("type") or "文本")
-                if mtype == "系统消息":
+                parsed = parse_rich_message(str(r.get("content") or ""), mtype)
+                content = str(parsed.get("text") or f"[{mtype}]")
+                ts = float(r.get("create_time") or time.time())
+
+                if parsed.get("is_recalled"):
+                    self.store.update_watermark(wxid, seq)
+                    revoked_id = int(parsed.get("revoked_new_msg_id") or 0)
+                    self.store.mark_message_recalled(wxid, new_msg_id=revoked_id, content="[消息已撤回]")
                     continue
-                content = _clean_wx_content(str(r.get("content") or ""), mtype)
-                is_self = (r.get("sender_username") == self.transport.self_wxid)
+                if mtype == "系统消息":
+                    self.store.update_watermark(wxid, seq)
+                    continue
+
+                is_self = r.get("sender_username") == self.transport.self_wxid
                 if is_self:
+                    self.store.update_watermark(wxid, seq)
                     if self._is_echo_from_twin(wxid, content):
                         continue
                     self.store.record_message(
@@ -453,50 +601,55 @@ class TwinEngine:
                         direction="out_owner",
                         content=content,
                         msg_type=mtype,
-                        local_id=int(r.get("local_id") or 0),
+                        local_id=l_id,
                         sort_seq=seq,
-                        created_at=float(r.get("create_time") or time.time()),
+                        created_at=ts,
+                        quote_summary=str(parsed.get("quote_summary") or ""),
+                        media_meta=dict(parsed.get("media_meta") or {}),
                     )
                     hrs = float(self.cfg.get("rhythm", "manual_takeover_hours", 6.0))
                     self.store.set_takeover(wxid, hrs, f"检测到你本人亲自发送「{content[:16]}」，自动暂停 {hrs:g}h")
                     with self._lock:
                         self.pending.pop(wxid, None)
+                    self.store.complete_pending_batch(wxid, max_seq=seq)
                     continue
 
-                new_count += 1
-                self.store.record_message(
-                    wxid=wxid,
-                    direction="in",
-                    content=content,
-                    msg_type=mtype,
-                    local_id=int(r.get("local_id") or 0),
-                    sort_seq=seq,
-                    created_at=float(r.get("create_time") or time.time()),
-                )
-                if c["stopped"] or float(c["takeover_until"] or 0) > time.time():
-                    continue
-
-                # 两种模式都只攒批：auto 模式到点自动处理，confirm 模式等本人点「生成建议」才调模型
-                now = time.time()
+                # 重新读取实时状态，防止循环中用户刚点击接管或停止
+                fresh = self.store.get_contact(wxid)
+                if not fresh:
+                    break
+                should_enqueue = not (fresh["stopped"] or float(fresh["takeover_until"] or 0) > time.time())
                 wait_s = self._compute_debounce_seconds()
                 cap_s = float(self.cfg.get("rhythm", "debounce_hard_cap", 420))
-                with self._lock:
-                    pb = self.pending.get(wxid)
-                    if pb is None:
-                        self.pending[wxid] = PendingBatch(
-                            wxid=wxid,
-                            label=c["label"],
-                            first_at=now,
-                            due_at=now + wait_s,
-                            messages=[{"msg_type": mtype, "content": content}],
-                        )
-                    else:
-                        pb.messages.append({"msg_type": mtype, "content": content})
-                        pb.messages = pb.messages[-40:]
-                        pb.due_at = min(pb.first_at + cap_s, max(pb.due_at, now + min(25.0, wait_s * 0.35)))
+                res = self.store.record_inbound_and_enqueue(
+                    wxid=wxid,
+                    label=fresh["label"],
+                    seq=seq,
+                    msg_row={
+                        "msg_type": mtype,
+                        "content": content,
+                        "local_id": l_id,
+                        "created_at": ts,
+                        "quote_summary": str(parsed.get("quote_summary") or ""),
+                        "media_meta": dict(parsed.get("media_meta") or {}),
+                    },
+                    wait_s=wait_s,
+                    cap_s=cap_s,
+                    should_enqueue=should_enqueue,
+                )
+                if res.get("inserted"):
+                    new_count += 1
+                    tone = classify_message_tone(content)
+                    self.store.backfill_turn_outcome_reply(wxid, int(res.get("msg_id") or 0), ts, content, tone)
+                    if res.get("queued"):
+                        for item in self.store.load_pending_batches(recover_processing=False):
+                            if item["wxid"] == wxid:
+                                with self._lock:
+                                    self.pending[wxid] = PendingBatch.from_dict(item)
+                                break
         return new_count
 
-    # ---------------- 核心单轮决策（带互斥锁 + 单句裁剪 + 试算预览支持） ----------------
+    # ---------------- 核心单轮决策 ----------------
     def process_contact_turn(
         self,
         wxid: str,
@@ -505,8 +658,10 @@ class TwinEngine:
         send_immediately: bool = False,
         dry_run: bool = False,
         confirmed: bool = False,
+        instruction: str = "",
+        avoid_replies: list[str] | None = None,
     ) -> dict[str, Any]:
-        # 确认模式硬闸门：未经本人确认的调用一律降级为「只出草稿」，任何入口都绕不过去
+        # 确认模式硬闸门：未经本人确认的调用一律降级为 dry_run
         if not dry_run and not confirmed and self.store.mode == "confirm":
             dry_run = True
         if not dry_run:
@@ -523,34 +678,72 @@ class TwinEngine:
             self._inflight.add(wxid)
 
         try:
-            res = self._process_contact_turn_locked(wxid, trigger_type, batch_messages, send_immediately, dry_run)
-            # 演练沙盒（agent_propose）的预览不进待确认队列，避免把模拟消息当成真草稿发出去
+            res = self._process_contact_turn_locked(
+                wxid, trigger_type, batch_messages, send_immediately, dry_run,
+                instruction=instruction, avoid_replies=avoid_replies,
+            )
             if dry_run and res.get("status") == "proposed" and trigger_type != "agent_propose":
-                self._remember_draft(wxid, res)
+                self._remember_draft(wxid, res, trigger_type=trigger_type, instruction=instruction, avoid_replies=avoid_replies, batch_messages=batch_messages)
             return res
         finally:
             with self._lock:
                 self._inflight.discard(wxid)
 
-    def _remember_draft(self, wxid: str, res: dict[str, Any]) -> None:
+    def _remember_draft(
+        self,
+        wxid: str,
+        res: dict[str, Any],
+        *,
+        trigger_type: str = "inbound_batch",
+        instruction: str = "",
+        avoid_replies: list[str] | None = None,
+        batch_messages: list[dict] | None = None,
+    ) -> dict[str, Any]:
         c = self.store.get_contact(wxid)
+        tail = self.store.get_thread_messages(wxid, limit=1)
+        last_seq = int(tail[-1].get("sort_seq") or 0) if tail else 0
+        last_id = int(tail[-1].get("id") or 0) if tail else 0
+        replies = list(res.get("replies") or [])
+        now = time.time()
+        draft = {
+            "draft_id": f"dr_{int(now * 1000)}_{secrets.token_hex(3)}",
+            "wxid": wxid,
+            "label": c["label"] if c else wxid,
+            "text": " / ".join(replies).strip(),
+            "replies": replies,
+            "trigger_type": trigger_type,
+            "kind": "proactive" if trigger_type == "proactive" else "reply",
+            "is_proactive": trigger_type == "proactive",
+            "strategy": str(res.get("strategy") or ""),
+            "photo_action": str(res.get("photo_action") or "none"),
+            "matched_real_photo": str(res.get("matched_real_photo") or ""),
+            "photo_path": str(res.get("matched_real_photo") or ""),
+            "instruction": instruction,
+            "avoid_replies": list(avoid_replies or []),
+            "last_inbound_seq": last_seq,
+            "last_inbound_id": last_id,
+            "model_used": str(res.get("model_used") or ""),
+            "latency_ms": int(res.get("latency_ms") or 0),
+            "source_batch": list(batch_messages or []),
+            "status": "pending",
+            "created_at": now,
+        }
+        saved = self.store.save_draft(wxid, draft)
         with self._lock:
-            self.drafts[wxid] = {
-                "wxid": wxid,
-                "label": c["label"] if c else wxid,
-                "text": " / ".join(res.get("replies") or []).strip(),
-                "strategy": str(res.get("strategy") or ""),
-                "photo_action": str(res.get("photo_action") or "none"),
-                "matched_real_photo": str(res.get("matched_real_photo") or ""),
-                "created_at": time.time(),
-            }
+            self.drafts[wxid] = saved
+        return saved
 
     def drafts_view(self) -> list[dict[str, Any]]:
         with self._lock:
-            return sorted(self.drafts.values(), key=lambda d: d["created_at"], reverse=True)
+            return sorted(self.drafts.values(), key=lambda d: float(d.get("created_at") or 0), reverse=True)
 
-    def generate_draft(self, wxid: str, kind: str = "reply") -> dict[str, Any]:
-        """确认模式：本人点击后才调用模型生成草稿，绝不发送。kind=reply 回未处理的新消息，kind=proactive 生成主动话题。"""
+    def generate_draft(
+        self,
+        wxid: str,
+        kind: str = "reply",
+        instruction: str = "",
+        regenerate: bool = False,
+    ) -> dict[str, Any]:
         if self.store.mode != "confirm":
             return {"ok": False, "error": "当前为自动模式，不需要生成待确认草稿"}
         c = self.store.get_contact(wxid)
@@ -558,25 +751,42 @@ class TwinEngine:
             return {"ok": False, "error": "contact_not_found"}
         if c["stopped"]:
             return {"ok": False, "error": "该联系人已触发停止条件，无法生成草稿"}
+
+        avoid: list[str] = []
+        prev = self.drafts.get(wxid)
+        if regenerate and prev:
+            avoid = list(prev.get("avoid_replies") or [])
+            if prev.get("text"):
+                avoid.append(str(prev["text"]))
+            avoid = avoid[-5:]
+            if not instruction and prev.get("instruction"):
+                instruction = str(prev.get("instruction"))
+
         batch: list[dict] = []
         if kind == "reply":
             with self._lock:
                 pb = self.pending.get(wxid)
-            batch = list(pb.messages) if pb else []
+            batch = list(pb.messages) if pb else (list(prev.get("source_batch") or []) if (regenerate and prev) else [])
             if not batch:
                 kind = "proactive"
         trigger = "inbound_batch" if kind == "reply" else "proactive"
-        res = self.process_contact_turn(wxid, trigger_type=trigger, batch_messages=batch, dry_run=True)
-        return {"ok": True, **res}
+        res = self.process_contact_turn(
+            wxid,
+            trigger_type=trigger,
+            batch_messages=batch,
+            dry_run=True,
+            instruction=instruction,
+            avoid_replies=avoid,
+        )
+        return {"ok": True, **res, "draft": self.drafts.get(wxid)}
 
     def _already_landed(self, wxid: str, text: str) -> bool:
-        """回读真实微信会话尾部，判断这段话是否已经发出去过，避免「确认发送」造成重复。"""
         norm = (text or "").strip()
         if not norm:
             return False
         try:
             rows = self.transport.fetch_recent(wxid, limit=12)
-        except Exception:
+        except Exception:  # noqa: BLE001
             rows = []
         for r in rows:
             if r.get("sender_username") != self.transport.self_wxid:
@@ -587,35 +797,162 @@ class TwinEngine:
         tail = self.store.get_thread_messages(wxid, limit=6)
         return bool(tail) and tail[-1]["direction"] in ("out_twin", "out_owner") and str(tail[-1]["content"]).strip() == norm
 
-    def confirm_send_text(self, wxid: str, text: str) -> dict[str, Any]:
-        """本人确认后发送指定文本；已落库则不重复发送。"""
+    def confirm_send_text(
+        self,
+        wxid: str,
+        text: str,
+        *,
+        photo_path: str = "",
+        is_proactive: bool | None = None,
+        expected_draft_id: str = "",
+        expected_last_seq: int | None = None,
+        allow_stale: bool = False,
+        allow_leak_override: bool = False,
+        record_draft_edit: bool = True,
+    ) -> dict[str, Any]:
+        """本人确认后发送文本及可选白名单真图；持双锁防并发重发并补写审计/配额/效果反馈。"""
         c = self.store.get_contact(wxid)
         if not c:
             return {"ok": False, "error": "contact_not_found"}
         text = (text or "").strip()
-        if not text:
+        if not text and not photo_path:
             return {"ok": False, "error": "发送内容为空"}
-        if self._already_landed(wxid, text):
+
+        with self._lock:
+            if wxid in self._inflight:
+                return {"ok": False, "code": "busy", "error": "该联系人正在发送中，请勿重复点击"}
+            self._inflight.add(wxid)
+            draft = dict(self.drafts[wxid]) if wxid in self.drafts else None
+
+        lease = self.store.try_acquire_send_lease(wxid, ttl_s=30.0)
+        if lease is None:
+            with self._lock:
+                self._inflight.discard(wxid)
+            return {"ok": False, "code": "busy", "error": "另一进程正在向该联系人发送消息，已拦截防重发"}
+
+        try:
+            if expected_draft_id and draft and draft.get("draft_id") and draft["draft_id"] != expected_draft_id:
+                return {"ok": False, "code": "stale_draft", "error": "草稿已更新，请刷新后重新确认发送"}
+
+            if not allow_stale and expected_last_seq is not None:
+                tail = self.store.get_thread_messages(wxid, limit=1)
+                cur_seq = int(tail[-1].get("sort_seq") or 0) if tail else 0
+                if cur_seq > int(expected_last_seq):
+                    return {"ok": False, "code": "stale_thread", "error": "对方刚发来了新消息，建议先刷新草稿后再发送"}
+
+            if text and not allow_leak_override:
+                leak = check_cross_contact_leak(
+                    [text],
+                    wxid,
+                    self.store.list_contacts_light(),
+                    person_relations=self.store.list_person_relations(wxid),
+                )
+                if leak:
+                    return {"ok": False, "code": "cross_contact_leak", "error": leak}
+
+            norm_photo = ""
+            if photo_path:
+                cand_p = str(Path(photo_path).resolve())
+                allowed = {str(Path(p["path"]).resolve()) for p in self.store.list_real_catalog(only_real=True)}
+                if cand_p not in allowed or not Path(cand_p).is_file():
+                    return {"ok": False, "error": "所选照片不在已登记真实相册中，拒绝发送"}
+                norm_photo = cand_p
+
+            if text and self._already_landed(wxid, text) and not norm_photo:
+                self.store.delete_draft(wxid)
+                self.store.complete_pending_batch(wxid)
+                with self._lock:
+                    self.pending.pop(wxid, None)
+                    self.drafts.pop(wxid, None)
+                return {"ok": True, "deduped": True, "message": "该内容已在会话中，未重复发送"}
+
+            sent_text_ok = True
+            msg = "ok"
+            if text:
+                mark_ts = self._mark_twin_sent(wxid, text)
+                sent_text_ok, msg = self.transport.send_text(wxid, c["label"], text)
+                if not sent_text_ok:
+                    self._unmark_twin_sent(wxid, text, mark_ts)
+                    return {"ok": False, "error": msg}
+                self.store.record_message(wxid=wxid, direction="out_twin", content=text, msg_type="文本")
+
+            photo_sent = ""
+            if norm_photo:
+                ok_img, img_msg = self.transport.send_image(wxid, c["label"], Path(norm_photo))
+                if ok_img:
+                    photo_sent = norm_photo
+                    self.store.record_photo_sent(norm_photo, "real", wxid, "确认发送")
+                    self.store.record_message(
+                        wxid=wxid,
+                        direction="out_twin",
+                        content=f"[发送图片:real] {Path(norm_photo).name}",
+                        msg_type="图片",
+                        media_path=norm_photo,
+                    )
+                elif not text:
+                    return {"ok": False, "error": img_msg}
+
+            effective_pro = bool(is_proactive) if is_proactive is not None else bool(draft and draft.get("is_proactive"))
+            trig = "proactive" if effective_pro else "confirmed_send"
+            did = self.store.record_decision(
+                trigger_type=trig,
+                target_wxid=wxid,
+                target_label=c["label"],
+                inbound_msg_count=0,
+                model_used=str((draft or {}).get("model_used") or "owner-confirmed"),
+                latency_ms=int((draft or {}).get("latency_ms") or 0),
+                decision_items=["本人确认发送" + ("(含图)" if photo_sent else "")],
+                strategy=str((draft or {}).get("strategy") or "确认发送"),
+                raw_obj={"text": text, "photo_sent": photo_sent, "is_proactive": effective_pro},
+                owner_intervened=True,
+                status="ok",
+            )
+            self.store.record_turn_outcome(
+                wxid=wxid,
+                decision_id=did,
+                direction="out_twin",
+                trigger_type=trig,
+                strategy=str((draft or {}).get("strategy") or "确认发送"),
+                model_used=str((draft or {}).get("model_used") or "owner-confirmed"),
+                relation_type=c.get("relation_type", "dating"),
+                heat_before=int(c.get("heat_score", 50)),
+            )
+            if effective_pro:
+                self.store.bump_unanswered_proactive(wxid)
+            orig_draft_txt = str((draft or {}).get("text") or "").strip()
+            if record_draft_edit and orig_draft_txt and text and text != orig_draft_txt:
+                try:
+                    self.store.record_tone_edit(
+                        wxid=wxid,
+                        style_tier="confirmed_send",
+                        original_draft=orig_draft_txt,
+                        final_text=text,
+                        diff_summary="确认发送前本人微调",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("自动记录草稿改写偏好失败：%s", exc)
+            self.store.set_takeover(wxid, 0, "")
+            self.store.delete_draft(wxid)
+            self.store.complete_pending_batch(wxid)
             with self._lock:
                 self.pending.pop(wxid, None)
                 self.drafts.pop(wxid, None)
-            return {"ok": True, "deduped": True, "message": "该内容已在会话中，未重复发送"}
-        self._mark_twin_sent(wxid, text)
-        ok, msg = self.transport.send_text(wxid, c["label"], text)
-        if not ok:
-            return {"ok": False, "error": msg}
-        self.store.record_message(wxid=wxid, direction="out_twin", content=text, msg_type="文本")
-        self.store.set_takeover(wxid, 0, "")
-        with self._lock:
-            self.pending.pop(wxid, None)
-            self.drafts.pop(wxid, None)
-        return {"ok": True, "message": msg}
+            return {"ok": True, "message": msg, "photo_sent": photo_sent, "decision_id": did}
+        finally:
+            self.store.release_send_lease(wxid, lease)
+            with self._lock:
+                self._inflight.discard(wxid)
 
-    def dismiss_draft(self, wxid: str) -> dict[str, Any]:
+    def dismiss_draft(self, wxid: str, clear_pending: bool = False) -> dict[str, Any]:
+        """放弃当前草稿；默认保留 pending_batches，避免丢掉未回复入站消息。"""
+        self.store.delete_draft(wxid)
         with self._lock:
             self.drafts.pop(wxid, None)
-            self.pending.pop(wxid, None)
-        return {"ok": True}
+            if clear_pending:
+                self.pending.pop(wxid, None)
+        if clear_pending:
+            self.store.complete_pending_batch(wxid)
+        return {"ok": True, "cleared_pending": bool(clear_pending)}
 
     def _process_contact_turn_locked(
         self,
@@ -624,6 +961,8 @@ class TwinEngine:
         batch_messages: list[dict] | None,
         send_immediately: bool,
         dry_run: bool,
+        instruction: str = "",
+        avoid_replies: list[str] | None = None,
     ) -> dict[str, Any]:
         c = self.store.get_contact(wxid)
         if not c:
@@ -631,24 +970,29 @@ class TwinEngine:
         if c["stopped"] and trigger_type not in ("manual_force", "agent_propose"):
             return {"status": "skipped_stopped"}
 
+        rel = normalize_relation_type(c.get("relation_type"))
+        exemptions = self.store.get_guard_exemptions(wxid)
         batch = batch_messages or []
-        inbound_texts = [m["content"] for m in batch if m.get("content")]
-        is_proactive = (trigger_type == "proactive")
+        inbound_texts = [str(m["content"]) for m in batch if m.get("content")]
+        is_proactive = trigger_type == "proactive"
 
-        hard_no = detect_hard_refusal(inbound_texts)
-        if hard_no:
-            self.store.mark_stopped(wxid, True, f"对方明确拒绝：「{hard_no}」")
-            aid = self.store.create_alert(
-                wxid=wxid,
-                label=c["label"],
-                kind="rejected_cold",
-                summary=f"对方发出明确拒绝信号（{hard_no}），已立即停止自动回复与主动联系。",
-                trigger_messages="\n".join(inbound_texts),
-            )
-            return {"status": "stopped_on_refusal", "alert_id": aid, "llm_called": False}
+        if rel == "dating":
+            hard_no = detect_hard_refusal(inbound_texts, exemptions=exemptions)
+            if hard_no:
+                self.store.mark_stopped(wxid, True, f"对方明确拒绝：「{hard_no}」")
+                aid = self.store.create_alert(
+                    wxid=wxid,
+                    label=c["label"],
+                    kind="rejected_cold",
+                    summary=f"对方发出明确拒绝信号（{hard_no}），已立即停止自动回复与主动联系。",
+                    trigger_messages="\n".join(inbound_texts),
+                )
+                return {"status": "stopped_on_refusal", "alert_id": aid, "llm_called": False}
 
         thread_msgs = self.store.get_thread_messages(wxid, limit=int(self.cfg.get("advisor", "history_window", 120)))
-        cold_reason = detect_sustained_coldness(thread_msgs, int(c["unanswered_proactive"]))
+        cold_reason = detect_sustained_coldness(
+            thread_msgs, int(c["unanswered_proactive"]), exemptions=exemptions, relation_type=rel
+        )
         if cold_reason and not dry_run:
             self.store.mark_stopped(wxid, True, cold_reason)
             aid = self.store.create_alert(
@@ -660,17 +1004,42 @@ class TwinEngine:
             )
             return {"status": "stopped_on_coldness", "alert_id": aid, "llm_called": False}
 
-        pre_invite_hit = detect_invite_meet_relation(inbound_texts)
+        pre_invite_hit = detect_invite_meet_relation(inbound_texts, exemptions=exemptions, relation_type=rel)
 
-        # 从本地深度书籍向量库召回最匹配当前追求阶段与语境的 Top-3 理论段落（仅供 AI 内部推理）
-        kb_query = (
-            f"阶段:{c.get('pursuit_stage','icebreak')} "
-            + (" ".join(inbound_texts) if inbound_texts else f"主动推进找女生聊天 破冰 升温 {c.get('stage','')}")
-        )
-        book_passages = self.kb.retrieve(kb_query, top_k=3)
+        book_passages: list[dict[str, Any]] = []
+        if rel == "dating":
+            kb_query = (
+                f"阶段:{c.get('pursuit_stage', 'icebreak')} "
+                + (" ".join(inbound_texts) if inbound_texts else f"主动推进找女生聊天 破冰 升温 {c.get('stage', '')}")
+            )
+            book_passages = self.kb.retrieve(kb_query, top_k=3)
 
         today_str = time.strftime("%Y-%m-%d")
         lt = self.store.get_live_tuning()
+        privacy_cfg = self.store.get_privacy_redaction_config()
+        all_contacts_light = self.store.list_contacts_light()
+        person_rels = self.store.list_person_relations(wxid)
+        name_map = {str(x["wxid"]): str(x.get("label") or x["wxid"]) for x in all_contacts_light}
+        leak_notes: list[str] = []
+        for rel_row in person_rels:
+            if not rel_row.get("do_not_leak"):
+                continue
+            other_id = str(rel_row["dst_wxid"]) if str(rel_row["src_wxid"]) == wxid else str(rel_row["src_wxid"])
+            other_name = name_map.get(other_id, other_id)
+            note_txt = str(rel_row.get("note") or "").strip()
+            leak_notes.append(f"严禁提及「{other_name}」" + (f"（{note_txt}）" if note_txt else ""))
+        tone_hints: list[str] = []
+        recent_edits = self.store.list_tone_edits(wxid, limit=8)
+        if recent_edits:
+            avg_d = sum(int(e.get("len_delta") or 0) for e in recent_edits) / len(recent_edits)
+            if avg_d <= -3:
+                tone_hints.append(f"本人常把草稿删短约 {abs(avg_d):.0f} 字，请更凝练")
+            elif avg_d >= 4:
+                tone_hints.append(f"本人常把草稿扩充约 {avg_d:.0f} 字，可多给半句细节")
+            sample_final = str(recent_edits[0].get("final_text") or "").strip()
+            if sample_final:
+                tone_hints.append(f"最近改写定稿例句：「{sample_final[:32]}」")
+
         prompt_msgs = build_turn_prompt(
             trigger_type=trigger_type,
             contact=c,
@@ -680,15 +1049,20 @@ class TwinEngine:
             owner_profile=self.store.get_owner_profile(),
             photo_policy=self.store.get_photo_policy(),
             style=self.style,
-            today_timeline=self.store.get_today_timeline(today_str),
+            today_timeline=self.store.list_today_timeline(today_str),
             advisor_overview=self.store.get_advisor_overview(),
             real_catalog=self.media.available_catalog_for(wxid),
             book_passages=book_passages,
             custom_directives=str(lt.get("custom_directives") or ""),
+            instruction=instruction,
+            avoid_replies=avoid_replies,
+            privacy_enabled=bool(privacy_cfg.get("enabled", True)),
+            do_not_leak_notes=leak_notes,
+            tone_learning_hints=tone_hints,
         )
 
         try:
-            plan, model_used, latency_ms = self.llm.call_json(prompt_msgs)
+            raw_plan, model_used, latency_ms = self.llm.call_json(prompt_msgs, privacy_config=privacy_cfg)
         except LLMExhaustedError as e:
             if dry_run:
                 return {"status": "api_failure", "error": str(e)}
@@ -718,61 +1092,62 @@ class TwinEngine:
             )
             return {"status": "api_failure", "alert_id": aid, "error": str(e)}
 
-        raw_replies = plan.get("replies") if isinstance(plan.get("replies"), list) else []
+        plan = validate_model_plan(raw_plan, c)
         replies = sanitize_and_cap_replies(
-            raw_replies,
-            self.style,
-            is_proactive=is_proactive,
-            inbound_texts=inbound_texts,
+            plan["replies"], self.style, is_proactive=is_proactive, inbound_texts=inbound_texts
         )
-        # 额外检查不要与上一条我刚发的话重复
         if replies and thread_msgs and thread_msgs[-1]["direction"] in ("out_twin", "out_owner"):
-            last_my = thread_msgs[-1]["content"]
-            from .guards import text_redundancy
+            last_my = str(thread_msgs[-1]["content"])
             replies = [r for r in replies if text_redundancy(r, last_my) < 0.35]
 
         plan["replies"] = replies
         decision_items = count_decisions_in_turn(plan)
+        leak_err = check_cross_contact_leak(replies, wxid, all_contacts_light, person_relations=person_rels)
 
-        # 若是 Agent MCP 先商量或前端演练沙盒（dry_run=True），完整跑完后置底线判定与配图匹配，但不改库也不真发
         if dry_run:
-            esc = plan.get("escalate") if isinstance(plan.get("escalate"), dict) else {}
+            esc = plan["escalate"]
             esc_needed = bool(esc.get("needed"))
             esc_kind = str(esc.get("kind") or "").strip()
-            post_invite_hit = pre_invite_hit or detect_invite_meet_relation(replies)
+            esc_reason_preview = str(esc.get("reason") or "").strip()
+            post_invite_hit = pre_invite_hit or detect_invite_meet_relation(replies, exemptions=exemptions, relation_type=rel)
             if post_invite_hit and not esc_needed:
                 esc_needed = True
-                esc_kind = "invite_meet_relation"
-            if str(plan.get("zone") or "") == "rejected" or str(plan.get("tier") or "") == "paused":
+                esc_kind = "work_commitment" if rel != "dating" else "invite_meet_relation"
+            if rel == "dating" and (plan["zone"] == "rejected" or plan["tier"] == "paused"):
                 esc_needed = True
                 esc_kind = esc_kind or "rejected_cold"
-            missing_q = str(plan.get("missing_fact_question") or "").strip()
-            photo_spec = plan.get("photo") if isinstance(plan.get("photo"), dict) else {}
+            if leak_err:
+                esc_needed = True
+                esc_kind = "cross_contact_leak"
+                esc_reason_preview = leak_err
+            missing_q = plan["missing_fact_question"]
+            photo_spec = plan["photo"]
             matched_photo = ""
-            if photo_spec.get("action") == "use_real":
-                p_hit = self.media.pick_real_photo(wxid, str(photo_spec.get("tag_or_prompt") or ""), str(photo_spec.get("category") or ""))
+            if photo_spec["action"] == "use_real":
+                p_hit = self.media.pick_real_photo(wxid, photo_spec["tag_or_prompt"], photo_spec["category"])
                 matched_photo = str(p_hit) if p_hit else ""
             return {
                 "status": "escalated_preview" if esc_needed else ("waiting_fact_preview" if missing_q else "proposed"),
                 "model_used": model_used,
                 "latency_ms": latency_ms,
-                "strategy": plan.get("strategy", ""),
+                "strategy": plan["strategy"],
                 "tactical_cards": [f"{x['book']}·{x['section']}" for x in book_passages],
                 "replies": [] if (esc_needed or missing_q) else replies,
-                "draft_for_owner": str(plan.get("draft_for_owner") or (" / ".join(replies))).strip(),
+                "draft_for_owner": plan["draft_for_owner"] or " / ".join(replies),
                 "escalate_kind": esc_kind,
+                "escalate_reason": esc_reason_preview,
                 "missing_fact_question": missing_q,
-                "photo_action": photo_spec.get("action", "none"),
+                "photo_action": photo_spec["action"],
                 "matched_real_photo": matched_photo,
                 "plan": plan,
                 "decisions_count": len(decision_items),
                 "decision_items": decision_items,
             }
 
-        patch = plan.get("profile_patch") if isinstance(plan.get("profile_patch"), dict) else {}
-        new_signals = plan.get("new_signals") if isinstance(plan.get("new_signals"), list) else []
-        zone = str(plan.get("zone") or c["zone"])
-        tier = str(plan.get("tier") or c["tier"])
+        patch = plan["profile_patch"]
+        new_signals = plan["new_signals"]
+        zone = plan["zone"]
+        tier = plan["tier"]
 
         gap_default = {
             "push": float(self.cfg.get("advisor", "gap_push", 18)),
@@ -780,10 +1155,7 @@ class TwinEngine:
             "down": float(self.cfg.get("advisor", "gap_down", 120)),
             "paused": 9999.0,
         }.get(tier, 36.0)
-        try:
-            proactive_h = max(gap_default * 0.7, float(plan.get("next_proactive_hours") or gap_default))
-        except Exception:
-            proactive_h = gap_default
+        proactive_h = max(gap_default * 0.7, float(plan["next_proactive_hours"] or gap_default))
         next_proactive_at = time.time() + proactive_h * 3600
 
         self.store.apply_profile_patch(
@@ -794,51 +1166,54 @@ class TwinEngine:
             tier=tier,
             next_proactive_at=next_proactive_at,
         )
+        if "heat_score" in patch:
+            self.store.backfill_turn_outcome_heat(wxid, int(patch["heat_score"]))
 
-        for adj in plan.get("others_adjust") or []:
-            if isinstance(adj, dict) and adj.get("wxid") and adj["wxid"] != wxid:
+        for adj in plan["others_adjust"]:
+            if adj["wxid"] != wxid:
                 other = self.store.get_contact(adj["wxid"])
                 if other and not other["stopped"]:
                     self.store.apply_profile_patch(
                         wxid=adj["wxid"],
-                        patch={"assessment": str(adj.get("reason") or other["assessment"])},
-                        tier=str(adj.get("tier") or other["tier"]),
+                        patch={"assessment": adj["reason"] or other["assessment"]},
+                        tier=adj["tier"],
                     )
 
-        anchor = str(plan.get("today_anchor") or "").strip()
-        if anchor:
-            hr = time.localtime().tm_hour
-            slot = "morning" if hr < 11 else ("noon" if hr < 14 else ("afternoon" if hr < 18 else "evening"))
-            self.store.add_today_anchor(today_str, slot, anchor, wxid)
-
-        draft = str(plan.get("draft_for_owner") or (" / ".join(replies))).strip()
-        esc = plan.get("escalate") if isinstance(plan.get("escalate"), dict) else {}
+        draft_txt = plan["draft_for_owner"] or " / ".join(replies)
+        esc = plan["escalate"]
         esc_needed = bool(esc.get("needed"))
         esc_kind = str(esc.get("kind") or "").strip()
         esc_reason = str(esc.get("reason") or "").strip()
 
-        post_invite_hit = pre_invite_hit or detect_invite_meet_relation(replies)
+        post_invite_hit = pre_invite_hit or detect_invite_meet_relation(replies, exemptions=exemptions, relation_type=rel)
         if post_invite_hit and not esc_needed:
             esc_needed = True
-            esc_kind = "invite_meet_relation"
-            esc_reason = f"消息涉及邀约/见面/关系确认（「{post_invite_hit}」）"
+            esc_kind = "work_commitment" if rel != "dating" else "invite_meet_relation"
+            esc_reason = f"消息涉及需本人确认事项（「{post_invite_hit}」）"
 
-        if zone == "rejected" or tier == "paused" or esc_kind == "rejected_cold":
+        if rel == "dating" and (zone == "rejected" or tier == "paused" or esc_kind == "rejected_cold"):
             esc_needed = True
             esc_kind = "rejected_cold"
             esc_reason = esc_reason or "军师判定对方拒绝或持续冷淡，已停机止损"
             self.store.mark_stopped(wxid, True, esc_reason)
 
-        missing_q = str(plan.get("missing_fact_question") or "").strip()
+        missing_q = plan["missing_fact_question"]
         if missing_q and self.store.mode == "auto":
-            # 自动模式从不向本人索要确认：缺事实就按现有信息直接推进，不弹提问、不等回答
-            log.info("[auto] %s 缺少事实「%s」，自动模式不向本人确认，直接继续", c["label"], missing_q)
+            log.info("[auto] %s 缺少事实「%s」，自动模式不向本人确认", c["label"], missing_q)
             missing_q = ""
-        leak_err = check_cross_contact_leak(replies, wxid, self.store.list_contacts())
+
         if leak_err:
             esc_needed = True
-            esc_kind = "takeover"
+            esc_kind = "cross_contact_leak"
             esc_reason = leak_err
+        elif plan["today_anchor"]:
+            anchor_leak = check_cross_contact_leak(
+                [plan["today_anchor"]], wxid, all_contacts_light, person_relations=person_rels
+            )
+            if anchor_leak is None:
+                hr = time.localtime().tm_hour
+                slot = "morning" if hr < 11 else ("noon" if hr < 14 else ("afternoon" if hr < 18 else "evening"))
+                self.store.add_today_anchor(today_str, slot, plan["today_anchor"], source_wxid=wxid, source="auto")
 
         did = self.store.record_decision(
             trigger_type=trigger_type,
@@ -848,7 +1223,7 @@ class TwinEngine:
             model_used=model_used,
             latency_ms=latency_ms,
             decision_items=decision_items,
-            strategy=str(plan.get("strategy") or ""),
+            strategy=plan["strategy"],
             raw_obj=plan,
             escalated=bool(esc_needed or missing_q),
             escalate_kind=esc_kind or ("missing_fact" if missing_q else ""),
@@ -863,8 +1238,7 @@ class TwinEngine:
                 kind=esc_kind or "invite_meet_relation",
                 summary=esc_reason or "触发底线升级，请本人处理",
                 trigger_messages="\n".join(inbound_texts),
-                # 自动模式只通知不索要确认；确认模式才把草稿交给本人拍板
-                draft_reply=draft if self.store.mode == "confirm" else "",
+                draft_reply=draft_txt if self.store.mode == "confirm" else "",
                 decision_id=did,
             )
             return {
@@ -874,7 +1248,7 @@ class TwinEngine:
                 "decision_id": did,
                 "decisions_count": len(decision_items),
                 "decision_items": decision_items,
-                "draft_reply": draft,
+                "draft_reply": draft_txt,
             }
 
         if missing_q:
@@ -884,7 +1258,7 @@ class TwinEngine:
                 kind="missing_fact",
                 summary=f"缺少真实个人经历，回答一次写入事实库后永久自动：{missing_q}",
                 trigger_messages="\n".join(inbound_texts),
-                draft_reply=draft,
+                draft_reply=draft_txt,
                 fact_question=missing_q,
                 decision_id=did,
             )
@@ -896,84 +1270,104 @@ class TwinEngine:
                 "decisions_count": len(decision_items),
             }
 
-        sent_bubbles: list[str] = []
-        cps = max(1.5, float(self.cfg.get("rhythm", "typing_cps", 4.2)))
-        for idx, bubble in enumerate(replies):
-            if idx > 0 and not send_immediately:
-                time.sleep(min(5.0, max(1.5, len(bubble) / cps + random.uniform(0.5, 1.2))))
-            self._mark_twin_sent(wxid, bubble)
-            ok, msg = self.transport.send_text(wxid, c["label"], bubble)
-            if not ok:
-                if self.store.mode == "auto":
-                    # 自动模式不向本人确认，仅留日志
-                    log.warning("[auto] %s 发送未确认，已停止防重发：%s", c["label"], msg)
-                    return {"status": "send_failed", "error": msg, "sent_bubbles": sent_bubbles}
-                aid = self.store.create_alert(
+        lease = self.store.try_acquire_send_lease(wxid, ttl_s=30.0)
+        if lease is None:
+            return {"status": "busy", "error": "另一进程正在向该联系人发送"}
+
+        try:
+            sent_bubbles: list[str] = []
+            cps = max(1.5, float(self.cfg.get("rhythm", "typing_cps", 4.2)))
+            for idx, bubble in enumerate(replies):
+                if idx > 0 and not send_immediately:
+                    time.sleep(min(5.0, max(1.5, len(bubble) / cps + random.uniform(0.5, 1.2))))
+                mark_ts = self._mark_twin_sent(wxid, bubble)
+                ok, msg = self.transport.send_text(wxid, c["label"], bubble)
+                if not ok:
+                    self._unmark_twin_sent(wxid, bubble, mark_ts)
+                    if self.store.mode == "auto":
+                        log.warning("[auto] %s 发送未确认，已停止防重发：%s", c["label"], msg)
+                        return {"status": "send_failed", "error": msg, "sent_bubbles": sent_bubbles}
+                    aid = self.store.create_alert(
+                        wxid=wxid,
+                        label=c["label"],
+                        kind="send_failed",
+                        summary=f"微信窗口发送未确认（已停止防重发）：{msg}",
+                        trigger_messages="\n".join(inbound_texts),
+                        draft_reply=" / ".join(replies[idx:]),
+                        decision_id=did,
+                    )
+                    return {"status": "send_failed", "error": msg, "alert_id": aid, "sent_bubbles": sent_bubbles}
+                self.store.record_message(wxid=wxid, direction="out_twin", content=bubble, msg_type="文本")
+                sent_bubbles.append(bubble)
+
+            photo_sent_path = ""
+            img_path, img_kind = self.media.resolve_photo(wxid, plan["photo"])
+            if img_path:
+                if not send_immediately:
+                    time.sleep(random.uniform(1.2, 2.2))
+                ok_img, _ = self.transport.send_image(wxid, c["label"], img_path)
+                if ok_img:
+                    photo_sent_path = str(img_path)
+                    self.store.record_photo_sent(photo_sent_path, img_kind, wxid, plan["photo"]["tag_or_prompt"])
+                    self.store.record_message(
+                        wxid=wxid,
+                        direction="out_twin",
+                        content=f"[发送图片:{img_kind}] {img_path.name}",
+                        msg_type="图片",
+                        media_path=photo_sent_path,
+                    )
+
+            if sent_bubbles or photo_sent_path:
+                self.store.record_turn_outcome(
                     wxid=wxid,
-                    label=c["label"],
-                    kind="api_failure",
-                    summary=f"微信窗口发送未确认（已停止防重发）：{msg}",
-                    trigger_messages="\n".join(inbound_texts),
-                    draft_reply=" / ".join(replies[idx:]),
                     decision_id=did,
-                )
-                return {"status": "send_failed", "error": msg, "alert_id": aid, "sent_bubbles": sent_bubbles}
-            self.store.record_message(wxid=wxid, direction="out_twin", content=bubble, msg_type="文本")
-            sent_bubbles.append(bubble)
-
-        photo_sent_path = ""
-        photo_spec = plan.get("photo") if isinstance(plan.get("photo"), dict) else {}
-        img_path, img_kind = self.media.resolve_photo(wxid, photo_spec)
-        if img_path:
-            if not send_immediately:
-                time.sleep(random.uniform(1.2, 2.2))
-            ok_img, _ = self.transport.send_image(wxid, c["label"], img_path)
-            if ok_img:
-                photo_sent_path = str(img_path)
-                self.store.record_photo_sent(photo_sent_path, img_kind, wxid, str(photo_spec.get("tag_or_prompt") or ""))
-                self.store.record_message(
-                    wxid=wxid,
                     direction="out_twin",
-                    content=f"[发送图片:{img_kind}] {img_path.name}",
-                    msg_type="图片",
-                    media_path=photo_sent_path,
+                    trigger_type=trigger_type,
+                    strategy=plan["strategy"],
+                    model_used=model_used,
+                    tactics=[f"{x['book']}·{x['section']}" for x in book_passages],
+                    relation_type=rel,
+                    heat_before=int(c.get("heat_score", 50)),
                 )
+            if is_proactive and (sent_bubbles or photo_sent_path):
+                self.store.bump_unanswered_proactive(wxid)
 
-        if is_proactive and (sent_bubbles or photo_sent_path):
-            self.store.bump_unanswered_proactive(wxid)
-
-        return {
-            "status": "sent",
-            "decision_id": did,
-            "model_used": model_used,
-            "latency_ms": latency_ms,
-            "strategy": plan.get("strategy"),
-            "tactical_cards": [f"{x['book']}·{x['section']}" for x in book_passages],
-            "sent_bubbles": sent_bubbles,
-            "photo_sent": photo_sent_path,
-            "decisions_count": len(decision_items),
-            "decision_items": decision_items,
-            "plan": plan,
-        }
+            return {
+                "status": "sent",
+                "decision_id": did,
+                "model_used": model_used,
+                "latency_ms": latency_ms,
+                "strategy": plan["strategy"],
+                "tactical_cards": [f"{x['book']}·{x['section']}" for x in book_passages],
+                "sent_bubbles": sent_bubbles,
+                "photo_sent": photo_sent_path,
+                "decisions_count": len(decision_items),
+                "decision_items": decision_items,
+                "plan": plan,
+            }
+        finally:
+            self.store.release_send_lease(wxid, lease)
 
     def backfill_contact_facts(self, wxid: str) -> dict[str, Any]:
-        """一次性把历史聊天里她亲口说过的具体事实抽成永久记忆，避免以后重复问已知的事。"""
         c = self.store.get_contact(wxid)
         if not c:
             return {"ok": False, "error": "contact_not_found"}
         depth = int(self.cfg.get("advisor", "backfill_history", 400))
         for r in self.transport.fetch_recent(wxid, limit=depth):
-            if r.get("type") == "系统消息":
+            mtype = str(r.get("type") or "文本")
+            parsed = parse_rich_message(str(r.get("content") or ""), mtype)
+            if parsed.get("is_recalled") or mtype == "系统消息":
                 continue
             self.store.record_message(
                 wxid=wxid,
                 direction="out_owner" if r.get("sender_username") == self.transport.self_wxid else "in",
-                content=_clean_wx_content(str(r.get("content") or ""), str(r.get("type") or "文本")),
-                msg_type=str(r.get("type") or "文本"),
+                content=str(parsed.get("text") or ""),
+                msg_type=mtype,
                 local_id=int(r.get("local_id") or 0),
                 sort_seq=int(r.get("sort_seq") or 0),
                 created_at=float(r.get("create_time") or time.time()),
                 is_history=True,
+                quote_summary=str(parsed.get("quote_summary") or ""),
             )
         thread = self.store.get_thread_messages(wxid, limit=depth)
         if not thread:
@@ -1002,7 +1396,8 @@ class TwinEngine:
             return {"status": "empty"}
         msgs = build_review_prompt(overview)
         plan, model_used, latency_ms = self.llm.call_json(msgs)
-        adjs = plan.get("adjustments") if isinstance(plan.get("adjustments"), list) else []
+        raw_adjs = plan.get("adjustments")
+        adjs: list[Any] = raw_adjs if isinstance(raw_adjs, list) else []
         items = [f"全局复盘({len(overview)}人)"]
         for a in adjs:
             if not isinstance(a, dict) or not a.get("wxid"):
@@ -1036,19 +1431,11 @@ class TwinEngine:
     # ---------------- 常驻主循环 ----------------
     def tick(self) -> None:
         self.poll_once()
-        # 确认模式：后台只同步消息，绝不调用模型、绝不发送；草稿由本人点「生成建议」才生成
         if self.store.mode == "confirm":
             return
-        # 零浪费后台半开自愈：仅对冷却已到期的故障渠道探测恢复，绝不对健康渠道烧钱
         self.llm.maybe_probe_failed_channels()
-        # 硬性准入闸门：未接通模型、未完成人格画像或相册策略未配时，严禁开启自动聊天
         ready, _ = self.check_ready_to_chat()
-        if not ready:
-            return
-        # 全局总开关关闭时：只静默同步水位，绝不发起模型调用或发送消息
-        if not self.store.auto_enabled:
-            return
-        if self.is_quiet_hours():
+        if not ready or not self.store.auto_enabled or self.is_quiet_hours():
             return
 
         now = time.time()
@@ -1057,38 +1444,48 @@ class TwinEngine:
             for wxid, pb in list(self.pending.items()):
                 if now >= pb.due_at and wxid not in self._inflight:
                     due_batches.append(self.pending.pop(wxid))
+                    self.store.mark_batch_processing(wxid)
         for pb in due_batches:
-            self.process_contact_turn(pb.wxid, trigger_type="inbound_batch", batch_messages=pb.messages)
+            res = self.process_contact_turn(pb.wxid, trigger_type="inbound_batch", batch_messages=pb.messages)
+            if res.get("status") in ("api_failure", "busy", "send_failed"):
+                re_due = now + 60.0
+                pb.due_at = re_due
+                pb.status = "waiting"
+                with self._lock:
+                    self.pending[pb.wxid] = pb
+                self.store.requeue_pending_batch(pb.wxid, re_due)
+            else:
+                self.store.complete_pending_batch(pb.wxid, max_seq=pb.max_seq)
 
         t = time.localtime(now)
         today = time.strftime("%Y-%m-%d", t)
         if t.tm_hour >= int(self.cfg.get("advisor", "review_hour", 10)) and self.store.get_kv("last_review_day") != today:
-            if len(self.store.list_contacts()) >= 2:
+            if len(self.store.list_contacts_light()) >= 2:
                 try:
                     self.run_daily_review()
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     log.warning("每日复盘异常: %s", e)
             else:
                 self.store.set_kv("last_review_day", today)
 
-        # 多线追女生主动调度：全局每日主动总配额（支持 Agent 热调优）+ 开环到期优先 + 高热度优先 + 防连续追发门禁
         lt_cap = self.store.get_live_tuning().get("max_daily_proactive_global")
         daily_cap = int(lt_cap if lt_cap is not None else self.cfg.get("advisor", "max_daily_proactive_global", 6))
         if self.store.proactive_count_today_global() >= daily_cap:
             return
 
+        contacts = self.store.list_contacts()
+        msg_map = self.store.get_recent_messages_by_contacts([c["wxid"] for c in contacts], limit_per_contact=10)
         candidates: list[tuple[int, int, float, str]] = []
-        for c in self.store.list_contacts():
+        for c in contacts:
             wxid = c["wxid"]
             if wxid in self.pending or wxid in self._inflight:
                 continue
             if float(c["takeover_until"] or 0) > now:
                 continue
-            t_msgs = self.store.get_thread_messages(wxid, limit=10)
+            t_msgs = msg_map.get(wxid, [])
             allowed, _reason = can_auto_proactive(c, t_msgs, now)
             if not allowed:
                 continue
-            # 检查是否有今天到期的开环事件（例如她周四考驾照）
             due_loop = any(
                 (not lp.get("done")) and lp.get("due_date") and lp["due_date"] <= today
                 for lp in (c.get("open_loops") or [])
@@ -1108,12 +1505,12 @@ class TwinEngine:
         self._stop_evt.clear()
         interval = max(1.0, float(self.cfg.get("wechat", "poll_interval", 2.0)))
 
-        def _loop():
+        def _loop() -> None:
             while not self._stop_evt.is_set():
                 try:
                     self.tick()
-                except Exception as e:
-                    log.exception("主循环单轮异常: %s", e)
+                except Exception:
+                    log.exception("主循环单轮异常")
                 self._stop_evt.wait(interval)
 
         self._worker_thread = threading.Thread(target=_loop, name="twin-daemon", daemon=True)

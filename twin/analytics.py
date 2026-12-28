@@ -1,12 +1,9 @@
-"""量化亲密关系行为遥测引擎 (Quantitative Dyadic Social Telemetry Engine) v6。
+"""量化亲密关系与社交行为遥测引擎 (v7)。
 
-完全基于单人微信真实消息时间戳与文本特征的确定性数学建模（零大模型幻觉、可复现、可用于科研论文评估）：
-1. Reciprocity Index (RI, 0~100): 双向投入对等指数（综合字数比与消息条数比）
-2. Latency Symmetry Score (LSS, 0~100): 响应延迟对称度（过滤过夜 >8h 间隔，对比双方中位回复速度）
-3. Curiosity & Warmth Index (CWI, 0~100): 好奇心与情绪热度（对方主动提问率 + 正向情绪词/笑声密度 + 连发分享率）
-4. Initiation Balance (IB, 0~100): 主动发起平衡度（沉默 >6h 后谁先破冰）
-5. Momentum Slope (升温 / 稳定 / 降温): 近 7 天与前期互动强度的变化斜率
-6. 五维雷达分 (attraction, comfort, reciprocity, timing, tension) + 基准等级 (S/A/B/C/D) + 线下邀约成熟度 (0~100%)
+基于单人微信真实消息时间戳与文本特征的确定性数学建模：
+- 共享 ``classify_message_tone`` 判定 warm/cold/neutral（修复短词/爱意词/疑问词误判）；
+- 自动排除富媒体占位符（[图片]/[语音]/[消息已撤回] 等），避免稀释真实长度与温度统计；
+- 支持 ``relation_type``（dating/friend/work/family）标签适配，不再把所有私聊硬套恋爱评级。
 """
 from __future__ import annotations
 
@@ -16,39 +13,118 @@ import statistics
 import time
 from typing import Any
 
-QUESTION_RE = re.compile(r"[?？]|(吗|呢|么|啥|哪|怎么|为啥|干嘛|几点|推荐|好吃吗|去哪|喜欢)[?？!！。~]*$")
-WARM_RE = re.compile(r"(哈哈|嘿嘿|嘻嘻|哈哈哈哈|笑死|好可爱|太绝了|哇|赞|厉害|喜欢|开心|期待|下次|一起|想吃|想去|超棒|不错|好玩|确实|太懂)")
-COLD_EXACT = {"嗯", "哦", "噢", "行", "好", "好的", "嗯嗯", "哦哦", "呵呵", "知道了", "随便", "还好", "忙"}
+from twin.models import normalize_relation_type
+
+QUESTION_RE = re.compile(
+    r"[?？]|(?<![a-zA-Z0-9])(吗|呢|么|啥|咋|哪|怎么|为啥|干嘛|几点|好吃吗|去哪|在哪|喜欢吗|有空吗|行不行|好不好)[?？!！。~]*$"
+)
+WARM_RE = re.compile(
+    r"(哈哈|嘿嘿|嘻嘻|笑死|好可爱|可爱|太绝了|哇|赞|厉害|喜欢|开心|期待|下次|一起|想吃|想去|超棒|不错|好玩|确实|太懂|"
+    r"想你|爱你|抱抱|么么|早安|晚安|好哒|行啊|来吧|走呀|去呀|马上|太好了|辛苦了|加油|谢谢|爱你哦|棒棒|贴心|真好)"
+)
+COLD_EXACT = {
+    "嗯", "哦", "噢", "行", "好", "好的", "嗯嗯", "哦哦", "呵呵",
+    "知道了", "随便", "还好", "忙", "在忙", "睡了", "拜", "88", "。","…", "...",
+}
+_MEDIA_PLACEHOLDER_RE = re.compile(r"^\[(?:图片|表情|语音|视频|文件|链接|小程序|位置|通话|红包|转账|合并转发|名片|消息已撤回|系统消息)[^\]]*\]$")
+_RECALLED_RE = re.compile(r"^\[(?:消息已撤回|已撤回)\]$")
 MIN_SAMPLE_MESSAGES = 10
+
+
+def is_media_placeholder(text: str) -> bool:
+    s = (text or "").strip()
+    return bool(not s or _MEDIA_PLACEHOLDER_RE.match(s) or _RECALLED_RE.match(s))
+
+
+def classify_message_tone(text: str) -> str:
+    """共享单句情绪温度分类（warm / cold / neutral），消除短词误判。"""
+    s = (text or "").strip()
+    if is_media_placeholder(s):
+        return "neutral"
+    if WARM_RE.search(s):
+        return "warm"
+    stripped_punct = s.strip("。！？!?,.，、~～… ")
+    if not stripped_punct or s in COLD_EXACT or stripped_punct in COLD_EXACT:
+        return "cold"
+    if len(stripped_punct) == 1 and stripped_punct in {"嗯", "哦", "噢", "行", "好", "呵", "哈", "呃", "额", "忙", "睡"}:
+        return "cold"
+    return "neutral"
+
+
+def _relation_copy(rel: str, grade: str, cold_rate: float, cwi: int, ri: int, ib: int, lss: int, stopped: bool) -> tuple[str, str, str]:
+    """按关系类型生成贴切的评级文案、归类标签与法则建议。"""
+    if rel == "work":
+        labels = {
+            "S": "S级 · 高效紧密协作", "A": "A级 · 响应顺畅可靠",
+            "B": "B级 · 常规事务沟通", "C": "C级 · 低频待跟进", "D": "D级 · 暂停/失联",
+        }
+        return labels.get(grade, "B级 · 常规事务沟通"), "工作协作 / 事务对接型", "清晰结论先行 × 确认交付节点"
+    if rel == "family":
+        labels = {
+            "S": "S级 · 亲近热络", "A": "A级 · 日常关心顺畅",
+            "B": "B级 · 常规报平安", "C": "C级 · 建议适度问候", "D": "D级 · 久未联系",
+        }
+        return labels.get(grade, "B级 · 常规报平安"), "家人长辈 / 亲情关怀型", "简短温暖报平安 × 关注作息健康"
+    if rel == "friend":
+        labels = {
+            "S": "S级 · 铁杆同频好友", "A": "A级 · 互动积极好友",
+            "B": "B级 · 日常泛交朋友", "C": "C级 · 低频点赞之交", "D": "D级 · 淡出/暂停",
+        }
+        return labels.get(grade, "B级 · 日常泛交朋友"), "日常朋友 / 轻松同频型", "自然分享见闻 × 零压力互助"
+
+    # 默认 dating
+    labels = {
+        "S": "S级 · 高双向黄金窗口", "A": "A级 · 主攻升温梯队",
+        "B": "B级 · 需价值拉升与推拉破局", "C": "C级 · 低频保温观察",
+        "D": "D级 · 建议止损归档" if stopped else "D级 · 建议止损省精力",
+    }
+    if stopped or cold_rate >= 0.55:
+        arch, law = "低兴趣客套 / 防御停滞型", "《理性男性》客观阈值止损 × 冷静期抽离法则"
+    elif cwi >= 68 and ib >= 45:
+        arch, law = "高响应开放 / 双向绿灯型", "《现代五步吸引法则》Step3~5 双向微投资与顺势邀约"
+    elif ri >= 55 and ib < 30 and cwi >= 48:
+        arch, law = "慢热回应型 / 需安全卸刹车", "《做你自己》双重控制模型（先卸防备刹车）× 戈特曼开环记忆"
+    elif lss < 40 and cwi >= 50:
+        arch, law = "高价值忙碌 / 情绪张力型", "《情欲与亲密》心理独立性 × 《Models》非需求感生活切片"
+    else:
+        arch, law = "观察破冰 / 价值展示期", "《Models》真实切片破冰 × 《影响力》小承诺阶梯"
+    return labels.get(grade, "B级 · 需价值拉升与推拉破局"), arch, law
 
 
 def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
     """从单个联系人的真实消息列表计算全部客观量化遥测指标（绝对单人隔离）。"""
-    msgs = sorted(messages or [], key=lambda m: (float(m.get("created_at") or 0), int(m.get("id") or 0)))
+    rel = normalize_relation_type(contact.get("relation_type"))
+    msgs = [
+        m for m in sorted(messages or [], key=lambda x: (float(x.get("created_at") or 0), int(x.get("id") or 0)))
+        if not m.get("is_recalled") and not _RECALLED_RE.match(str(m.get("content") or "").strip())
+    ]
     her_msgs = [m for m in msgs if m.get("direction") == "in"]
     my_msgs = [m for m in msgs if m.get("direction") in ("out_twin", "out_owner")]
+
+    her_text_msgs = [m for m in her_msgs if not is_media_placeholder(str(m.get("content") or ""))]
+    my_text_msgs = [m for m in my_msgs if not is_media_placeholder(str(m.get("content") or ""))]
 
     n_her = len(her_msgs)
     n_my = len(my_msgs)
     n_tot = n_her + n_my
+    n_her_txt = len(her_text_msgs)
 
-    her_lens = [len(str(m.get("content") or "").strip()) for m in her_msgs if str(m.get("content") or "").strip()]
-    my_lens = [len(str(m.get("content") or "").strip()) for m in my_msgs if str(m.get("content") or "").strip()]
+    her_lens = [len(str(m.get("content") or "").strip()) for m in her_text_msgs]
+    my_lens = [len(str(m.get("content") or "").strip()) for m in my_text_msgs]
     her_avg_len = round(sum(her_lens) / max(1, len(her_lens)), 1)
     my_avg_len = round(sum(my_lens) / max(1, len(my_lens)), 1)
 
-    # 1. Reciprocity Index (RI): 字数对等 + 条数对等
+    # 1. Reciprocity Index (RI)
     if n_tot < 2:
         ri = 50
     else:
         len_ratio = (her_avg_len + 2.0) / (my_avg_len + 2.0)
         cnt_ratio = (n_her + 1.0) / (n_my + 1.0)
-        # 对称区间 0.65~1.5 为高分，若对方远大于我(>1.0)则对追求方极佳
         len_score = min(100.0, 50.0 * math.sqrt(max(0.05, len_ratio)))
         cnt_score = min(100.0, 50.0 * math.sqrt(max(0.05, cnt_ratio)))
-        ri = int(round(max(5.0, min(100.0, 0.55 * len_score + 0.45 * cnt_score))))
+        ri = round(max(5.0, min(100.0, 0.55 * len_score + 0.45 * cnt_score)))
 
-    # 2. Latency Symmetry Score (LSS): 双方有效回合回复延迟中位数（忽略 >8h 过夜/新会话间隔）
+    # 2. Latency Symmetry Score (LSS) & Initiation Balance (IB)
     her_delays_min: list[float] = []
     my_delays_min: list[float] = []
     her_inits = 0
@@ -85,48 +161,50 @@ def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, 
     her_med_min = round(statistics.median(her_delays_min), 1) if her_delays_min else None
     my_med_min = round(statistics.median(my_delays_min), 1) if my_delays_min else None
     if her_med_min is not None and my_med_min is not None:
-        # 对方回复比我快或相当 -> 高分；对方慢我 5 倍以上 -> 低分
         ratio = (my_med_min + 2.0) / (her_med_min + 2.0)
-        lss = int(round(max(10.0, min(100.0, 58.0 + 28.0 * math.log2(max(0.1, ratio))))))
+        lss = round(max(10.0, min(100.0, 58.0 + 28.0 * math.log2(max(0.1, ratio)))))
     elif her_med_min is not None:
-        lss = int(round(max(20.0, min(95.0, 92.0 - 12.0 * math.log10(max(1.0, her_med_min))))))
+        lss = round(max(20.0, min(95.0, 92.0 - 12.0 * math.log10(max(1.0, her_med_min)))))
     else:
         lss = 50
 
-    # 3. Curiosity & Warmth Index (CWI)
+    # 3. Curiosity & Warmth Index (CWI)（基于纯文本有效样本，避免媒体占位符误拉低）
     q_cnt = 0
     warm_cnt = 0
     cold_cnt = 0
-    for m in her_msgs:
+    for m in her_text_msgs:
         txt = str(m.get("content") or "").strip()
         if not txt:
             continue
-        if QUESTION_RE.search(txt):
+        is_q = bool(QUESTION_RE.search(txt))
+        tone = classify_message_tone(txt)
+        if is_q:
             q_cnt += 1
-        if WARM_RE.search(txt):
+        if tone == "warm":
             warm_cnt += 1
-        if txt in COLD_EXACT or (len(txt) <= 2 and not WARM_RE.search(txt)):
+        elif tone == "cold" and not is_q:
             cold_cnt += 1
 
-    q_rate = round(q_cnt / max(1, n_her), 3)
-    warm_rate = round(warm_cnt / max(1, n_her), 3)
-    cold_rate = round(cold_cnt / max(1, n_her), 3)
+    denom = max(1, n_her_txt)
+    q_rate = round(q_cnt / denom, 3)
+    warm_rate = round(warm_cnt / denom, 3)
+    cold_rate = round(cold_cnt / denom, 3)
     burst_rate = round(her_bursts / max(1, n_her), 3)
-    if n_her == 0:
+    if n_her_txt == 0:
         cwi = 45
     else:
         raw_cwi = 38.0 + q_rate * 85.0 + warm_rate * 75.0 + burst_rate * 35.0 - cold_rate * 55.0
-        cwi = int(round(max(5.0, min(100.0, raw_cwi))))
+        cwi = round(max(5.0, min(100.0, raw_cwi)))
 
     # 4. Initiation Balance (IB)
     tot_init = her_inits + my_inits
-    ib = int(round((her_inits / tot_init) * 100)) if tot_init > 0 else 50
+    ib = round((her_inits / tot_init) * 100) if tot_init > 0 else 50
 
-    # 5. Momentum (近 7 天日均 vs 前 14 天日均，必须按窗口长度归一化后再比较)
+    # 5. Momentum（按窗口天数归一化）
     now = time.time()
     her_7d = sum(1 for m in her_msgs if now - float(m.get("created_at") or 0) <= 7 * 86400)
     her_prev = sum(1 for m in her_msgs if 7 * 86400 < now - float(m.get("created_at") or 0) <= 21 * 86400)
-    sample_sufficient = n_tot >= MIN_SAMPLE_MESSAGES
+    sample_sufficient = n_tot >= MIN_SAMPLE_MESSAGES and n_her_txt >= 3
     if not sample_sufficient:
         momentum = "数据不足"
         mom_score = 58
@@ -137,11 +215,11 @@ def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, 
         momentum = "升温" if her_7d >= 4 else "稳定"
         mom_score = 78 if her_7d >= 4 else 58
     else:
-        ratio = (her_7d / 7.0) / (her_prev / 14.0)
-        if ratio >= 1.25:
+        m_ratio = (her_7d / 7.0) / (her_prev / 14.0)
+        if m_ratio >= 1.25:
             momentum = "升温"
             mom_score = 78
-        elif ratio <= 0.6:
+        elif m_ratio <= 0.6:
             momentum = "降温"
             mom_score = 38
         else:
@@ -153,61 +231,44 @@ def compute_contact_telemetry(contact: dict[str, Any], messages: list[dict[str, 
     open_loops = [x for x in (contact.get("open_loops") or []) if not x.get("done")]
     stopped = bool(contact.get("stopped"))
 
-    attraction = int(round(max(5, min(100, 0.40 * cwi + 0.30 * ib + 0.30 * heat))))
-    comfort = int(round(max(5, min(100, 0.45 * ri + 0.30 * lss + 0.25 * (100 - cold_rate * 100)))))
+    attraction = round(max(5, min(100, 0.40 * cwi + 0.30 * ib + 0.30 * heat)))
+    comfort = round(max(5, min(100, 0.45 * ri + 0.30 * lss + 0.25 * (100 - cold_rate * 100))))
     reciprocity = ri
-    timing = int(round(max(5, min(100, 0.50 * mom_score + 0.30 * lss + (20 if open_loops else 8)))))
-    tension = int(round(max(5, min(100, 0.45 * cwi + 0.30 * (100 - abs(ri - 65)) + 0.25 * heat))))
+    timing = round(max(5, min(100, 0.50 * mom_score + 0.30 * lss + (20 if open_loops else 8))))
+    tension = round(max(5, min(100, 0.45 * cwi + 0.30 * (100 - abs(ri - 65)) + 0.25 * heat)))
 
     composite = 0.28 * attraction + 0.22 * comfort + 0.22 * reciprocity + 0.14 * timing + 0.14 * tension
     if stopped or contact.get("zone") == "rejected":
         grade = "D"
-        grade_label = "D级 · 建议止损归档"
         invite_pct = 0
     elif composite >= 78 and ri >= 58 and cwi >= 58:
         grade = "S"
-        grade_label = "S级 · 高双向黄金窗口"
-        invite_pct = min(98, int(round(composite + 8)))
+        invite_pct = min(98, round(composite + 8))
     elif composite >= 64:
         grade = "A"
-        grade_label = "A级 · 主攻升温梯队"
-        invite_pct = min(85, int(round(composite)))
+        invite_pct = min(85, round(composite))
     elif composite >= 48:
         grade = "B"
-        grade_label = "B级 · 需价值拉升与推拉破局"
-        invite_pct = max(15, int(round(composite * 0.72)))
+        invite_pct = max(15, round(composite * 0.72))
     elif composite >= 34:
         grade = "C"
-        grade_label = "C级 · 低频保温观察"
-        invite_pct = max(5, int(round(composite * 0.45)))
+        invite_pct = max(5, round(composite * 0.45))
     else:
         grade = "D"
-        grade_label = "D级 · 建议止损省精力"
         invite_pct = 5
 
     if not sample_sufficient:
         invite_pct = min(invite_pct, 20)
+    if rel != "dating":
+        invite_pct = 0
 
-    # 规则推导默认归类（未跑 LLM 深度诊断前也能立刻给出高价值客观洞察）
-    if stopped or cold_rate >= 0.55:
-        default_archetype = "低兴趣客套 / 防御停滞型"
-        default_law = "《理性男性》客观阈值止损 × 冷静期抽离法则"
-    elif cwi >= 68 and ib >= 45:
-        default_archetype = "高响应开放 / 双向绿灯型"
-        default_law = "《现代五步吸引法则》Step3~5 双向微投资与顺势邀约"
-    elif ri >= 55 and ib < 30 and cwi >= 48:
-        default_archetype = "慢热回应型 / 需安全卸刹车"
-        default_law = "《做你自己》双重控制模型（先卸防备刹车）× 戈特曼开环记忆"
-    elif lss < 40 and cwi >= 50:
-        default_archetype = "高价值忙碌 / 情绪张力型"
-        default_law = "《情欲与亲密》心理独立性 × 《Models》非需求感生活切片"
-    else:
-        default_archetype = "观察破冰 / 价值展示期"
-        default_law = "《Models》真实切片破冰 × 《影响力》小承诺阶梯"
+    grade_label, default_archetype, default_law = _relation_copy(rel, grade, cold_rate, cwi, ri, ib, lss, stopped)
 
     return {
+        "relation_type": rel,
         "sample_messages": n_tot,
         "her_messages": n_her,
+        "her_text_messages": n_her_txt,
         "my_messages": n_my,
         "her_avg_len": her_avg_len,
         "my_avg_len": my_avg_len,

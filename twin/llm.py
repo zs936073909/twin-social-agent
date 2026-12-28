@@ -15,13 +15,54 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from typing import Any
 
 from openai import OpenAI
 
+from twin.privacy import PRIVACY_SYSTEM_NOTICE, redact_payload, restore_payload
+
 log = logging.getLogger("twin.llm")
 
 USER_AGENT = "Twin-RelayClient/5.0"
+MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024  # 2MB 响应上限
+_HTTP_CODE_RE = re.compile(
+    r"(?:HTTP(?:/\d(?:\.\d)?)?\s+|status[_ ]?code[\s:=]+|Error code:\s*)"
+    r"(400|401|402|403|404|408|429|500|502|503|504)\b",
+    re.IGNORECASE,
+)
+
+
+class _HTTPStatusError(RuntimeError):
+    """携带上游响应头的 HTTP 错误异常，供 Retry-After 解析使用。"""
+
+    def __init__(self, message: str, headers: Any = None) -> None:
+        super().__init__(message)
+        self.headers = headers
+
+
+def _read_bounded(resp, limit: int = MAX_LLM_RESPONSE_BYTES) -> str:
+    raw = resp.read(limit + 1)
+    if len(raw) > limit:
+        raise RuntimeError(f"上游响应超过 {limit // (1024 * 1024)}MB 安全上限")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _parse_retry_after(err: Any) -> float | None:
+    hdrs = getattr(err, "headers", None)
+    if hdrs is None:
+        resp = getattr(err, "response", None)
+        hdrs = getattr(resp, "headers", None) if resp is not None else None
+    if not hdrs:
+        return None
+    raw = hdrs.get("Retry-After") or hdrs.get("retry-after")
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return min(600.0, max(1.0, val)) if val > 0 else None
+    except ValueError:
+        return None
 
 PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
@@ -135,13 +176,13 @@ def normalize_base_url(url: str) -> str:
     u = (url or "").strip().rstrip("/")
     if not u:
         return ""
-    if not re.match(r"^https?://", u, re.I):
+    if not re.match(r"^https?://", u, re.IGNORECASE):
         u = "https://" + u
     for suffix in ("/chat/completions", "/completions", "/images/generations", "/models"):
         if u.lower().endswith(suffix):
             u = u[: -len(suffix)].rstrip("/")
     # 如果只有域名没有路径段（例如 https://relay.xxx.com），自动补 /v1
-    m = re.match(r"^(https?://[^/]+)(.*)$", u, re.I)
+    m = re.match(r"^(https?://[^/]+)(.*)$", u, re.IGNORECASE)
     if m and (not m.group(2) or m.group(2) == "/"):
         u = m.group(1) + "/v1"
     return u
@@ -158,7 +199,7 @@ def extract_json_object(raw: str) -> dict[str, Any]:
         obj = json.loads(text)
         if isinstance(obj, dict):
             return obj
-    except Exception:
+    except (json.JSONDecodeError, ValueError, TypeError):
         pass
     start = text.find("{")
     end = text.rfind("}")
@@ -177,8 +218,11 @@ def _extract_http_code(err: Exception | str) -> int | None:
     if isinstance(code, int):
         return code
     s = str(err)
-    m = re.search(r"\b(400|401|402|403|404|408|429|500|502|503|504)\b", s)
-    return int(m.group(1)) if m else None
+    m = _HTTP_CODE_RE.search(s)
+    if m:
+        return int(m.group(1))
+    m_start = re.match(r"^\s*(400|401|402|403|404|408|429|500|502|503|504)\b", s)
+    return int(m_start.group(1)) if m_start else None
 
 
 def classify_error(err: Exception | str, consecutive_fails: int = 0, retry_after: float | None = None) -> tuple[str, float, str, bool]:
@@ -186,6 +230,7 @@ def classify_error(err: Exception | str, consecutive_fails: int = 0, retry_after
     返回: (status, cooldown_seconds, human_diagnosis, retry_same_channel_once)
     """
     code = _extract_http_code(err)
+    ra = retry_after if retry_after is not None else _parse_retry_after(err)
     s = str(err or "")
     sl = s.lower()
 
@@ -195,14 +240,14 @@ def classify_error(err: Exception | str, consecutive_fails: int = 0, retry_after
     if code in (401, 403) or "invalid_api_key" in sl or "unauthorized" in sl or "authentication" in sl or "not bound" in sl:
         return ("unhealthy", 1800.0, f"{code or 401} Key 无效、已过期或账号未绑定该模型权限", False)
 
-    if code == 402 or "insufficient_quota" in sl or "insufficient balance" in sl or "余额不足" in s or "quota exceeded" in sl or "credit" in sl and "exhaust" in sl:
+    if code == 402 or "insufficient_quota" in sl or "insufficient balance" in sl or "余额不足" in s or "quota exceeded" in sl or ("credit" in sl and "exhaust" in sl):
         return ("unhealthy", 1800.0, f"{code or 402} 账户余额或免费额度已耗尽", False)
 
     if code == 404 or "model_not_found" in sl or "does not exist" in sl or "no available channel" in sl or "无可用渠道" in s:
         return ("unhealthy", 1800.0, f"{code or 404} 模型 ID 不存在、已下架或中转站接口路径不对", False)
 
     if code == 429 or "rate limit" in sl or "too many requests" in sl or "限流" in s:
-        cd = float(retry_after) if (retry_after and retry_after > 0) else min(600.0, 60.0 * (2 ** min(consecutive_fails, 3)))
+        cd = float(ra) if (ra and ra > 0) else min(600.0, 60.0 * (2 ** min(consecutive_fails, 3)))
         return ("cooldown", cd, f"429 触发限流/并发上限，已自动冷却 {int(cd)}s 并切备用渠道", False)
 
     if code == 400 or "content_filter" in sl or "content policy" in sl or "敏感" in s:
@@ -219,9 +264,9 @@ def classify_error(err: Exception | str, consecutive_fails: int = 0, retry_after
 
 def _read_http_error_body(e: urllib.error.HTTPError) -> str:
     try:
-        raw = e.read().decode("utf-8", errors="replace")
+        raw = e.read(4096).decode("utf-8", errors="replace")
         return f"HTTP {e.code}: {raw[:220]}"
-    except Exception:
+    except Exception:  # noqa: BLE001
         return f"HTTP {e.code}: {e.reason}"
 
 
@@ -238,14 +283,14 @@ def fetch_remote_models(base_url: str, api_key: str, timeout: float = 12.0) -> d
     try:
         req = urllib.request.Request(f"{norm}/models", headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_bounded(resp)
         ms = int((time.time() - t0) * 1000)
         if "<html" in raw[:300].lower():
             return {"ok": False, "models": [], "latency_ms": ms, "error": "该地址返回网页 HTML，不是 OpenAI 兼容 API"}
         obj = json.loads(raw)
         items = obj.get("data") if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
         models = sorted({
-            str(x.get("id") or x.get("model") or x)
+            str(x.get("id") or x.get("model")) if isinstance(x, dict) else x.strip()
             for x in (items or [])
             if (isinstance(x, dict) and (x.get("id") or x.get("model"))) or (isinstance(x, str) and x.strip())
         })
@@ -253,9 +298,9 @@ def fetch_remote_models(base_url: str, api_key: str, timeout: float = 12.0) -> d
     except urllib.error.HTTPError as e:
         ms = int((time.time() - t0) * 1000)
         body = _read_http_error_body(e)
-        _, _, diag, _ = classify_error(body)
+        _, _, diag, _ = classify_error(body, retry_after=_parse_retry_after(e))
         return {"ok": False, "models": [], "latency_ms": ms, "error": f"拉取模型列表失败：{diag}（部分中转站会关闭 /models，仍可手填模型 ID 后点真连通检测）", "normalized_url": norm}
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         ms = int((time.time() - t0) * 1000)
         return {"ok": False, "models": [], "latency_ms": ms, "error": f"连接失败：{str(e)[:120]}", "normalized_url": norm}
 
@@ -269,11 +314,40 @@ class LLMClient:
         self.timeout = float(cfg.get("llm", "timeout", 110))
         self.max_tokens = int(cfg.get("llm", "max_tokens", 4096))
         self.temperature = float(cfg.get("llm", "temperature", 0.72))
+        self.max_attempts = max(1, int(cfg.get("llm", "max_attempts", 2)))
+        raw_backoff = cfg.get("llm", "backoff", [0.8, 2.0])
+        self.backoff: list[float] = [float(x) for x in raw_backoff] if isinstance(raw_backoff, list) and raw_backoff else [0.8]
         self._rr_lock = threading.Lock()
         self._rr_cursor = 0
         self._last_bg_probe = 0.0
+        self._client_lock = threading.Lock()
+        self._clients: OrderedDict[tuple[str, str, float], OpenAI] = OrderedDict()
         if self.store is not None:
             self.store.seed_default_providers_from_config(cfg)
+
+    def _get_openai_client(self, base_url: str, api_key: str, timeout: float) -> OpenAI:
+        norm = normalize_base_url(base_url)
+        key = (norm, (api_key or "ollama-local").strip(), float(timeout))
+        with self._client_lock:
+            existing = self._clients.get(key)
+            if existing is not None:
+                self._clients.move_to_end(key)
+                return existing
+            client = OpenAI(
+                base_url=norm,
+                api_key=key[1],
+                timeout=timeout,
+                max_retries=0,
+                default_headers={"User-Agent": USER_AGENT},
+            )
+            self._clients[key] = client
+            while len(self._clients) > 32:
+                _, evicted = self._clients.popitem(last=False)
+                try:
+                    evicted.close()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("关闭淘汰 OpenAI 客户端失败: %s", exc)
+            return client
 
     def _urllib_chat_once(
         self,
@@ -304,9 +378,9 @@ class LLMClient:
         req = urllib.request.Request(f"{norm}/chat/completions", data=payload, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_body = resp.read().decode("utf-8", errors="replace")
+                raw_body = _read_bounded(resp)
         except urllib.error.HTTPError as e:
-            raise RuntimeError(_read_http_error_body(e)) from e
+            raise _HTTPStatusError(_read_http_error_body(e), headers=e.headers) from e
 
         if "<html" in raw_body[:300].lower() or "<!doctype" in raw_body[:300].lower():
             raise RuntimeError("返回了 HTML 网页而非 JSON 响应 (<html)")
@@ -337,21 +411,16 @@ class LLMClient:
         temperature: float,
         timeout: float,
     ) -> tuple[str, dict[str, Any]]:
-        norm = normalize_base_url(base_url)
-        client = OpenAI(
-            base_url=norm,
-            api_key=(api_key or "ollama-local").strip(),
-            timeout=timeout,
-            max_retries=0,
-            default_headers={"User-Agent": USER_AGENT},
-        )
+        client = self._get_openai_client(base_url, api_key, timeout)
+        msgs_param: Any = messages
+        stream_opts: Any = {"include_usage": True}
         stream = client.chat.completions.create(
             model=model,
-            messages=messages,
+            messages=msgs_param,
             max_tokens=max_tokens,
             temperature=temperature,
             stream=True,
-            stream_options={"include_usage": True},
+            stream_options=stream_opts,
         )
         parts: list[str] = []
         usage: dict[str, Any] = {}
@@ -437,7 +506,7 @@ class LLMClient:
             try:
                 obj = extract_json_object(reply)
                 json_ok = isinstance(obj, dict)
-            except Exception:
+            except (ValueError, json.JSONDecodeError, TypeError):
                 json_ok = False
             status = "healthy" if json_ok else "degraded"
             msg = (
@@ -456,7 +525,7 @@ class LLMClient:
                 "message": msg,
                 "normalized_url": base_url,
             }
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             ms = int((time.time() - t0) * 1000)
             st, cd, diag, _ = classify_error(e, consecutive_fails=int(provider.get("consecutive_fails") or 0))
             if persist and pid and self.store:
@@ -487,7 +556,7 @@ class LLMClient:
                     time.sleep(0.25)
                 try:
                     r = self.probe_provider(p, persist=True)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     r = {"ok": False, "status": "unhealthy", "error": str(e), "latency_ms": 0}
                 out_g.append({"id": p["id"], "name": p["name"], "model": p["model"], **r})
             return out_g
@@ -614,14 +683,33 @@ class LLMClient:
         # 冷却中的渠道一律不参与本次调用：后台 maybe_probe_failed_channels 会在冷却到期后零浪费探测恢复
         return active
 
-    def call_json(self, messages: list[dict]) -> tuple[dict[str, Any], str, int]:
+    def call_json(
+        self,
+        messages: list[dict],
+        *,
+        privacy_config: dict[str, bool] | None = None,
+    ) -> tuple[dict[str, Any], str, int]:
         candidates = self._select_candidates()
         if not candidates:
             raise LLMExhaustedError(
                 "没有可用的模型渠道：渠道池为空、全部被禁用，或全部处于冷却中（冷却到期后会自动探测恢复）"
             )
 
+        p_cfg = privacy_config
+        if p_cfg is None and self.store is not None and hasattr(self.store, "get_privacy_redaction_config"):
+            p_cfg = self.store.get_privacy_redaction_config()
+        outbound_msgs, vault, redacted_hits = redact_payload(messages, p_cfg)
+        if redacted_hits > 0:
+            log.info("出站隐私脱敏生效：本次已替换 %d 处敏感字段", redacted_hits)
+            # 若系统提示词尚未包含占位符说明，自动补入
+            if outbound_msgs and isinstance(outbound_msgs[0], dict) and outbound_msgs[0].get("role") == "system":
+                sys_txt = str(outbound_msgs[0].get("content") or "")
+                if "[[PII_" not in sys_txt:
+                    outbound_msgs[0]["content"] = sys_txt + "\n\n" + PRIVACY_SYSTEM_NOTICE
+
+        restore_replies = bool((p_cfg or {}).get("restore_in_replies", False))
         errors_log: list[str] = []
+        sub_limit = max(1, min(2, self.max_attempts))
         for idx, ch in enumerate(candidates):
             pid = int(ch.get("id") or 0)
             base_url = normalize_base_url(str(ch.get("base_url") or ""))
@@ -632,21 +720,22 @@ class LLMClient:
             if not base_url or not model:
                 continue
 
-            # 单通道最多尝试 2 种底层栈（仅在瞬时网络/5xx 断连时重试短连接；鉴权/限流/余额错立即切下一渠道）
-            for sub_try in range(2):
+            for sub_try in range(sub_limit):
                 t0 = time.time()
                 try:
                     if sub_try == 0:
                         raw, usage = self._openai_stream_once(
-                            base_url, api_key, model, messages,
+                            base_url, api_key, model, outbound_msgs,
                             self.max_tokens, self.temperature, self.timeout,
                         )
                     else:
                         raw, usage = self._urllib_chat_once(
-                            base_url, api_key, model, messages,
+                            base_url, api_key, model, outbound_msgs,
                             self.max_tokens, self.temperature, self.timeout,
                         )
                     parsed = extract_json_object(raw)
+                    if vault and restore_replies:
+                        parsed = restore_payload(parsed, vault)
                     ms = int((time.time() - t0) * 1000)
                     if pid and self.store:
                         self.store.record_provider_call_result(pid, ok=True, latency_ms=ms, json_ok=True)
@@ -660,12 +749,12 @@ class LLMClient:
                     used_label = f"{ch_name} ({model})"
                     log.info("LLM 路由调用成功 channel=%s latency=%dms (第 %d 候选)", used_label, ms, idx + 1)
                     return parsed, used_label, ms
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     ms = int((time.time() - t0) * 1000)
                     st, cd, diag, can_retry_same = classify_error(e, consecutive_fails=int(ch.get("consecutive_fails") or 0))
                     log.warning("LLM 渠道 [%s] 第 %d 次尝试失败: %s -> %s", ch_name, sub_try + 1, e, diag)
-                    if sub_try == 0 and can_retry_same:
-                        time.sleep(0.8)
+                    if sub_try + 1 < sub_limit and can_retry_same:
+                        time.sleep(min(2.0, self.backoff[min(sub_try, len(self.backoff) - 1)]))
                         continue
                     if pid and self.store:
                         self.store.record_provider_call_result(pid, ok=False, latency_ms=ms, error=diag, cooldown_seconds=cd, status=st)

@@ -21,7 +21,7 @@ vendor/wechatauto_fork/
 
 Bundled front-end assets (twin/static/vendor/) are loaded from their upstream
 distributions at runtime and are not covered by the MIT grant above; see each
-library's own license (Tailwind CSS, daisyUI, Alpine.js, bigger-picture).
+library's own license (Tailwind CSS, Alpine.js, bigger-picture).
 
 Bundled knowledge texts under knowledge/books/ are original summaries written
 for this project and are released under the same MIT terms.

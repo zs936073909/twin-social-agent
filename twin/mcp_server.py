@@ -6,10 +6,12 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -26,11 +28,14 @@ from .guards import (
     sanitize_and_cap_replies,
     text_redundancy,
 )
+from .privacy import redact_payload
+from .storage.secrets import read_panel_token
 from .store import Store
 from .style import extract_from_wechat_db, load_style
 from .transport import FakeTransport, WeChatTransport
 
 SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+MAX_INGEST_FILE_BYTES = 10 * 1024 * 1024  # 10MB 单文件上限
 
 TOOLS = [
     {
@@ -220,21 +225,14 @@ class TwinMCPHandler:
 
     @staticmethod
     def _load_panel_token() -> str:
-        """读取方案 A 控制台鉴权令牌（config.toml 优先，其次本地持久化文件）。"""
+        """读取方案 A 控制台鉴权令牌（共用 secrets.read_panel_token）。"""
+        cfg_tok = ""
         try:
             cfg = load()
-            tok = str(cfg.get("panel", "token", "") or "").strip()
-            if tok:
-                return tok
-        except Exception:
-            pass
-        try:
-            f = DATA / "panel.token"
-            if f.is_file():
-                return f.read_text(encoding="utf-8").strip()
-        except Exception:
-            pass
-        return ""
+            cfg_tok = str(cfg.get("panel", "token", "") or "").strip()
+        except Exception:  # noqa: BLE001
+            cfg_tok = ""
+        return read_panel_token(DATA / "panel.token", configured=cfg_tok)
 
     def _try_plan_a_http(self, path: str, body: dict | None = None, timeout: float = 2.5) -> dict | None:
         """若方案 A 桌面常驻服务正在运行，通过本地 HTTP 控制面实时通信以实现内存级热同步。"""
@@ -253,7 +251,7 @@ class TwinMCPHandler:
                 )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
-        except Exception:
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
             return None
 
     @staticmethod
@@ -341,12 +339,29 @@ class TwinMCPHandler:
                 rag_q = f"阶段:{c.get('pursuit_stage','icebreak')} 趋势:{telemetry['momentum']} " + (" ".join(recent_in[-3:]) if recent_in else "主动破冰找女生聊天 五步法 女性欲望")
             book_passages = self.engine.kb.retrieve(rag_q, top_k=4)
 
+            exemptions = self.store.get_guard_exemptions(wxid)
+            rel = str(c.get("relation_type") or "dating")
             can_pro, pro_reason = can_auto_proactive(c, msgs)
-            hard_refusal = detect_hard_refusal(recent_in)
-            cold_reason = detect_sustained_coldness(msgs, int(c.get("unanswered_proactive") or 0))
-            invite_hit = detect_invite_meet_relation(recent_in)
+            hard_refusal = detect_hard_refusal(recent_in, exemptions=exemptions) if rel == "dating" else None
+            cold_reason = detect_sustained_coldness(msgs, int(c.get("unanswered_proactive") or 0), exemptions=exemptions, relation_type=rel)
+            invite_hit = detect_invite_meet_relation(recent_in, exemptions=exemptions, relation_type=rel)
 
-            return {
+            all_contacts_light = self.store.list_contacts_light()
+            name_map = {str(x["wxid"]): str(x.get("label") or x["wxid"]) for x in all_contacts_light}
+            do_not_leak_walls = [
+                {
+                    "other_wxid": str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"]),
+                    "other_label": name_map.get(
+                        str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"]),
+                        str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"]),
+                    ),
+                    "note": str(r.get("note") or ""),
+                }
+                for r in self.store.list_person_relations(wxid)
+                if r.get("do_not_leak")
+            ]
+
+            raw_ctx = {
                 "ok": True,
                 "zero_llm_context": True,
                 "owner_profile": self.store.get_owner_profile(),
@@ -360,6 +375,7 @@ class TwinMCPHandler:
                         "role": "her" if m["direction"] == "in" else ("owner" if m["direction"] == "out_owner" else "twin"),
                         "type": m["msg_type"],
                         "content": m["content"],
+                        "quote_summary": m.get("quote_summary") or "",
                         "ts": m["created_at"],
                     }
                     for m in msgs
@@ -370,6 +386,7 @@ class TwinMCPHandler:
                     "hard_refusal_hit": hard_refusal,
                     "sustained_coldness": cold_reason,
                     "invite_meet_relation_hit": invite_hit,
+                    "do_not_leak_walls": do_not_leak_walls,
                 },
                 "book_rag_passages": [
                     {"book": b["book"], "section": b["section"], "content": b["content"], "score": b["score"]}
@@ -380,6 +397,10 @@ class TwinMCPHandler:
                     for p in self.engine.media.available_catalog_for(wxid)
                 ],
             }
+            p_cfg = self.store.get_privacy_redaction_config()
+            redacted_ctx, _vault, hits = redact_payload(raw_ctx, p_cfg)
+            redacted_ctx["redacted_pii_count"] = hits
+            return redacted_ctx
 
         if name == "twin_save_contact_dossier":
             wxid = str(args["wxid"]).strip()
@@ -389,7 +410,7 @@ class TwinMCPHandler:
             adopted = bool(args.get("expectation_adopted", True))
             upd: dict[str, Any] = {"expectation_adopted": 1 if adopted else 0}
             for k in (
-                "goal_expectation", "stage", "pursuit_stage", "zone", "tier",
+                "relation_type", "goal_expectation", "stage", "pursuit_stage", "zone", "tier",
                 "heat_score", "weekly_proactive_max", "preferences", "open_loops", "strategy_report",
             ):
                 if k in args and args[k] is not None:
@@ -460,19 +481,24 @@ class TwinMCPHandler:
             )
             recent_in = [m["content"] for m in thread_msgs[-6:] if m.get("direction") == "in"]
 
-            hard_no = detect_hard_refusal(recent_in)
-            if hard_no:
-                self.store.mark_stopped(wxid, True, f"对方明确拒绝：「{hard_no}」")
-                aid = self.store.create_alert(
-                    wxid=wxid,
-                    label=c["label"],
-                    kind="rejected_cold",
-                    summary=f"对方发出明确拒绝信号（{hard_no}），已立即停止自动回复与主动联系。",
-                    trigger_messages="\n".join(recent_in),
-                )
-                return {"ok": False, "error": f"检测到对方明确拒绝（{hard_no}），已停机止损，禁止发送", "alert_id": aid}
+            exemptions = self.store.get_guard_exemptions(wxid)
+            rel = str(c.get("relation_type") or "dating")
+            if rel == "dating":
+                hard_no = detect_hard_refusal(recent_in, exemptions=exemptions)
+                if hard_no:
+                    self.store.mark_stopped(wxid, True, f"对方明确拒绝：「{hard_no}」")
+                    aid = self.store.create_alert(
+                        wxid=wxid,
+                        label=c["label"],
+                        kind="rejected_cold",
+                        summary=f"对方发出明确拒绝信号（{hard_no}），已立即停止自动回复与主动联系。",
+                        trigger_messages="\n".join(recent_in),
+                    )
+                    return {"ok": False, "error": f"检测到对方明确拒绝（{hard_no}），已停机止损，禁止发送", "alert_id": aid}
 
-            cold_reason = detect_sustained_coldness(thread_msgs, int(c.get("unanswered_proactive") or 0))
+            cold_reason = detect_sustained_coldness(
+                thread_msgs, int(c.get("unanswered_proactive") or 0), exemptions=exemptions, relation_type=rel
+            )
             if cold_reason:
                 self.store.mark_stopped(wxid, True, cold_reason)
                 aid = self.store.create_alert(
@@ -484,12 +510,12 @@ class TwinMCPHandler:
                 )
                 return {"ok": False, "error": f"检测到持续冷淡（{cold_reason}），已停机止损，禁止发送", "alert_id": aid}
 
-            invite_hit = detect_invite_meet_relation(recent_in) or detect_invite_meet_relation([raw_txt])
+            invite_hit = detect_invite_meet_relation(recent_in, exemptions=exemptions, relation_type=rel) or detect_invite_meet_relation([raw_txt], exemptions=exemptions, relation_type=rel)
             if invite_hit:
                 return {
                     "ok": False,
-                    "error": f"涉及邀约/见面/关系确认（「{invite_hit}」），必须由本人亲自处理，禁止代发",
-                    "escalate_kind": "invite_meet_relation",
+                    "error": f"涉及需本人确认事项（「{invite_hit}」），必须由本人亲自处理，禁止代发",
+                    "escalate_kind": "work_commitment" if rel != "dating" else "invite_meet_relation",
                     "draft_for_owner": raw_txt,
                 }
 
@@ -515,7 +541,12 @@ class TwinMCPHandler:
                 last_my = thread_msgs[-1].get("content") or ""
                 if text_redundancy(txt, last_my) >= 0.35:
                     return {"ok": False, "error": "与上一条我方发言高度重复，已拦截（避免话痨复读）"}
-            leak = check_cross_contact_leak([txt], wxid, self.store.list_contacts())
+            leak = check_cross_contact_leak(
+                [txt],
+                wxid,
+                self.store.list_contacts_light(),
+                person_relations=self.store.list_person_relations(wxid),
+            )
             if leak:
                 return {"ok": False, "error": f"防串线硬拦截：{leak}"}
 
@@ -531,31 +562,49 @@ class TwinMCPHandler:
             if self.engine._already_landed(wxid, txt):
                 return {"ok": True, "deduped": True, "message": "该内容已在会话中，未重复发送", "sent_text": ""}
 
-            self.engine._mark_twin_sent(wxid, txt)
-            ok, msg = self.transport.send_text(wxid, c["label"], txt)
-            if ok:
-                self.store.record_message(wxid, "out_twin", txt, "文本")
-                if is_pro:
-                    self.store.bump_unanswered_proactive(wxid)
-                self.store.record_decision(
-                    trigger_type="proactive" if is_pro else "agent_confirmed",
-                    target_wxid=wxid,
-                    target_label=c["label"],
-                    inbound_msg_count=0,
-                    model_used="host-agent-mcp",
-                    latency_ms=0,
-                    decision_items=["宿主Agent确认实发"],
-                    strategy="方案B原生Agent协同",
-                    raw_obj={"text": txt, "is_proactive": is_pro},
-                    status="ok",
-                )
-            photo_sent = ""
-            if ok and photo_p:
-                ok_img, _ = self.transport.send_image(wxid, c["label"], Path(photo_p))
-                if ok_img:
-                    photo_sent = photo_p
-                    self.store.record_photo_sent(photo_p, "real", wxid, "Agent确认发送")
-            return {"ok": ok, "message": msg, "sent_text": txt if ok else "", "photo_sent": photo_sent}
+            lease = self.store.try_acquire_send_lease(wxid, ttl_s=30.0)
+            if lease is None:
+                return {"ok": False, "error": "该联系人正在另一通道发送中，已拦截防重发"}
+            try:
+                mark_ts = self.engine._mark_twin_sent(wxid, txt)
+                ok, msg = self.transport.send_text(wxid, c["label"], txt)
+                if not ok:
+                    self.engine._unmark_twin_sent(wxid, txt, mark_ts)
+                else:
+                    self.store.record_message(wxid, "out_twin", txt, "文本")
+                    if is_pro:
+                        self.store.bump_unanswered_proactive(wxid)
+                    did = self.store.record_decision(
+                        trigger_type="proactive" if is_pro else "agent_confirmed",
+                        target_wxid=wxid,
+                        target_label=c["label"],
+                        inbound_msg_count=0,
+                        model_used="host-agent-mcp",
+                        latency_ms=0,
+                        decision_items=["宿主Agent确认实发"],
+                        strategy="方案B原生Agent协同",
+                        raw_obj={"text": txt, "is_proactive": is_pro},
+                        status="ok",
+                    )
+                    self.store.record_turn_outcome(
+                        wxid=wxid,
+                        decision_id=did,
+                        direction="out_twin",
+                        trigger_type="proactive" if is_pro else "agent_confirmed",
+                        strategy="方案B原生Agent协同",
+                        model_used="host-agent-mcp",
+                        relation_type=rel,
+                        heat_before=int(c.get("heat_score", 50)),
+                    )
+                photo_sent = ""
+                if ok and photo_p:
+                    ok_img, _ = self.transport.send_image(wxid, c["label"], Path(photo_p))
+                    if ok_img:
+                        photo_sent = photo_p
+                        self.store.record_photo_sent(photo_p, "real", wxid, "Agent确认发送")
+                return {"ok": ok, "message": msg, "sent_text": txt if ok else "", "photo_sent": photo_sent}
+            finally:
+                self.store.release_send_lease(wxid, lease)
 
         if name == "twin_set_auto_guard":
             return self.engine.apply_live_agent_tuning(
@@ -611,11 +660,12 @@ class TwinMCPHandler:
                 p = Path(fp)
                 if not p.is_file():
                     return {"ok": False, "error": f"文件不存在：{fp}"}
+                if p.stat().st_size > MAX_INGEST_FILE_BYTES:
+                    return {"ok": False, "error": f"文件超过 {MAX_INGEST_FILE_BYTES // (1024 * 1024)}MB 安全上限"}
                 import base64
                 raw_b64 = base64.b64encode(p.read_bytes()).decode("ascii")
                 fn = fn or p.name
             res = self.engine.kb.ingest_book_text(fn, content=content, raw_b64=raw_b64, distill=False)
-            # 若方案 A 正在运行，顺手通知它内存热重载新向量库
             reloaded_live = self._try_plan_a_http("/api/kb/reload", body={}) is not None
             return {"ok": True, **res, "plan_a_reloaded": reloaded_live}
 
@@ -654,7 +704,7 @@ class TwinMCPHandler:
                     "id": req_id,
                     "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]},
                 }
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -680,9 +730,11 @@ class _StdoutGuard:
 
 
 def run_stdio_server() -> int:
-    sys.stdin.reconfigure(encoding="utf-8")
+    if isinstance(sys.stdin, io.TextIOWrapper):
+        sys.stdin.reconfigure(encoding="utf-8")
     real_stdout = sys.stdout
-    real_stdout.reconfigure(encoding="utf-8", newline="\n")
+    if isinstance(real_stdout, io.TextIOWrapper):
+        real_stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.stdout = _StdoutGuard(real_stdout)
     handler = TwinMCPHandler()
     for line in sys.stdin:
@@ -691,7 +743,7 @@ def run_stdio_server() -> int:
             continue
         try:
             req = json.loads(s)
-        except Exception:
+        except json.JSONDecodeError:
             continue
         resp = handler.handle_rpc(req)
         if resp is not None:

@@ -3,7 +3,7 @@
 """
 from __future__ import annotations
 
-import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -31,7 +31,7 @@ def download_one(filename: str) -> bool:
                 target.write_bytes(r.read())
             print(f"[完成] {filename} ({target.stat().st_size / 1024 / 1024:.2f} MB)")
             return True
-        except Exception as e:
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
             print(f"[切换镜像] {base} 失败: {e}")
     return False
 

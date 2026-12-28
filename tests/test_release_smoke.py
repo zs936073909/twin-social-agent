@@ -6,23 +6,19 @@ import io
 import json
 import tempfile
 import threading
-import time
 import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from twin.analytics import compute_contact_telemetry
 from twin.config import Config, load
 from twin.engine import TwinEngine
 from twin.guards import (
-    can_auto_proactive,
-    check_cross_contact_leak,
     sanitize_and_cap_replies,
     validate_gen_image_prompt,
 )
 from twin.kb import KnowledgeBase, extract_text_from_uploaded_file
-from twin.llm import LLMClient, fetch_remote_models, normalize_base_url
+from twin.llm import fetch_remote_models, normalize_base_url
 from twin.mcp_server import TwinMCPHandler
 from twin.media import MediaManager
 from twin.panel import PanelServer
@@ -121,7 +117,7 @@ def run_smoke():
 
     # 3. 中转站多模型批量入池 + 假200拦截 + 401熔断无缝切备胎 + 量化遥测 + 方案 B MCP v0.5.0 热整改方案 A
     cfg = load()
-    mock_srv, mock_port, hits = _start_mock_relay()
+    mock_srv, mock_port, _hits = _start_mock_relay()
     try:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -211,6 +207,11 @@ def run_smoke():
                 store.close()
     finally:
         mock_srv.shutdown()
+
+
+def test_release_smoke() -> None:
+    """供 pytest 直接收集执行的离线全链路冒烟测试入口。"""
+    run_smoke()
 
 
 if __name__ == "__main__":

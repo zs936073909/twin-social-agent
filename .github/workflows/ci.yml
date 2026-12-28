@@ -1,0 +1,76 @@
+# GitHub Actions 持续集成流水线（Ubuntu + Python 3.11/3.12）
+# 说明：采用严格门禁策略（不加 || true）；随 M1–M5 里程碑逐模块收敛后，
+# ruff、mypy、pytest、JS 语法校验与静态资源体积红线将全部保持全绿通过。
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: 配置 Node.js（用于前端 ES Modules 语法校验）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 安装项目与开发测试依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: 代码规范检查（ruff）
+        run: ruff check twin tests scripts
+
+      - name: 静态类型检查（mypy）
+        run: mypy twin
+
+      - name: 运行自动化测试（pytest）
+        run: pytest -q
+
+      - name: 前端 ES Modules 语法检查（存在 JS 文件时执行）
+        run: |
+          if compgen -G "twin/static/js/*.js" > /dev/null; then
+            for f in twin/static/js/*.js; do
+              echo "检查 JS 语法: $f"
+              node --check "$f"
+            done
+          else
+            echo "当前尚无 twin/static/js/*.js，跳过语法检查"
+          fi
+
+      - name: 静态资源体积与冗余文件门禁
+        run: |
+          if [ -e "twin/static/vendor/daisyui.min.css" ]; then
+            echo "错误：检测到未引用的冗余文件 twin/static/vendor/daisyui.min.css（请移除）"
+            exit 1
+          fi
+          OVERSIZED="$(find twin/static -type f -size +1048576c)"
+          if [ -n "$OVERSIZED" ]; then
+            echo "错误：以下静态资源超过 1MB 上限："
+            echo "$OVERSIZED"
+            exit 1
+          fi
+          echo "静态资源门禁检查通过"

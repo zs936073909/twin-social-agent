@@ -1,0 +1,76 @@
+# 项目打包与工程化配置（统一管理依赖、CLI 入口、pytest、ruff 与 mypy）
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "twin-social-agent"
+version = "0.1.0"
+description = "本地优先的微信私聊 AI 分身与控制台（支持确认模式、多渠道 LLM 路由、RAG 知识库与 MCP）"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.60.0",
+    "numpy>=1.26.0",
+    "psutil>=5.9.0",
+    "pyperclip>=1.9.0",
+    "pypinyin>=0.51.0",
+    "pillow>=10.0.0",
+    'pywin32>=306; sys_platform == "win32"',
+    'uiautomation>=2.0.20; sys_platform == "win32"',
+    'PyAutoGUI>=0.9.54; sys_platform == "win32"',
+    "opencv-python>=4.9.0",
+    "cryptography>=42.0.0",
+    "zstandard>=0.22.0",
+    'winrt-runtime>=3.0.0; sys_platform == "win32"',
+    'winrt-Windows.Foundation>=3.0.0; sys_platform == "win32"',
+    'winrt-Windows.Graphics.Imaging>=3.0.0; sys_platform == "win32"',
+    'winrt-Windows.Media.Ocr>=3.0.0; sys_platform == "win32"',
+    'winrt-Windows.Storage>=3.0.0; sys_platform == "win32"',
+    'winrt-Windows.Storage.Streams>=3.0.0; sys_platform == "win32"',
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy"]
+keyring = ["keyring>=25.0.0"]
+
+[project.scripts]
+twin = "twin.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["twin*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+exclude = ["vendor", ".agents", ".venv", "frontend/node_modules"]
+target-version = "py311"
+line-length = 120
+
+[tool.mypy]
+python_version = "3.11"
+exclude = ["^vendor/"]
+
+[[tool.mypy.overrides]]
+module = [
+    "wechatauto",
+    "wechatauto.*",
+    "pyperclip",
+    "psutil",
+    "pypinyin",
+    "win32clipboard",
+    "win32con",
+    "win32crypt",
+    "win32api",
+    "win32gui",
+    "pywintypes",
+    "uiautomation",
+    "pyautogui",
+    "keyring",
+    "cv2",
+    "zstandard",
+]
+ignore_missing_imports = true

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 import os
 import sys
 import time
-from pathlib import Path
 
 import psutil
 
@@ -84,8 +84,8 @@ def stop_existing_daemon() -> bool:
                     p = psutil.Process(pid)
                     if p.create_time() == float(recorded.get("create_time") or 0):
                         pids.add(pid)
-        except Exception:
-            pass
+        except (OSError, ValueError, json.JSONDecodeError, psutil.Error) as exc:
+            logging.getLogger("twin.cli").debug("读取 PID 文件失败: %s", exc)
 
     killed = False
     for pid in pids:
@@ -94,25 +94,24 @@ def stop_existing_daemon() -> bool:
             p.terminate()
             p.wait(timeout=3)
             killed = True
-        except Exception:
+        except psutil.Error:
             try:
                 psutil.Process(pid).kill()
                 killed = True
-            except Exception:
-                pass
+            except psutil.Error as exc:
+                logging.getLogger("twin.cli").debug("强杀旧进程 %s 失败: %s", pid, exc)
     return killed
 
 
 def main(argv: list[str] | None = None) -> int:
     if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
-    try:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if isinstance(sys.stderr, io.TextIOWrapper):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
     parser = argparse.ArgumentParser(prog="twin", description="Twin · 微信分身与沟通博弈系统")
     sub = parser.add_subparsers(dest="cmd")
@@ -191,8 +190,8 @@ def main(argv: list[str] | None = None) -> int:
         engine.stop()
         try:
             PID_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
+        except OSError as exc:
+            logging.getLogger("twin.cli").debug("删除 PID 文件失败: %s", exc)
         os._exit(0)
 
     panel = PanelServer(engine, on_shutdown=_clean_exit)

@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import base64
+import io
+import ipaddress
 import json
 import logging
 import re
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 from .config import PHOTOS_GEN, PHOTOS_REAL
@@ -15,6 +20,64 @@ from .guards import validate_gen_image_prompt
 
 log = logging.getLogger("twin.media")
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+MAX_PHOTO_BYTES = 15 * 1024 * 1024  # 15MB 单图上限
+_ALLOWED_IMAGE_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
+
+
+def _verify_image_bytes(raw: bytes) -> str:
+    """使用 Pillow 校验真实图片并返回规范扩展名；非法数据抛 ValueError。"""
+    if not raw:
+        raise ValueError("图片内容为空")
+    if len(raw) > MAX_PHOTO_BYTES:
+        raise ValueError(f"单张图片超过 {MAX_PHOTO_BYTES // (1024 * 1024)}MB 上限")
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            fmt = (im.format or "").upper()
+            im.verify()
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+        raise ValueError(f"文件内容不是有效图片：{exc}") from exc
+    if fmt not in _ALLOWED_IMAGE_FORMATS:
+        raise ValueError(f"不支持的图片格式：{fmt or '未知'}（仅支持 JPG/PNG/WEBP）")
+    return _ALLOWED_IMAGE_FORMATS[fmt]
+
+
+def _is_safe_download_url(url: str) -> bool:
+    """SSRF 防护：仅允许公网 http/https 且拒绝内网/回环/链路本地/保留 IP。"""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "ip6-localhost") or host.endswith(".local"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        abs_url = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_safe_download_url(abs_url):
+            raise urllib.error.URLError(f"拒绝重定向到非公网地址：{abs_url}")
+        return super().redirect_request(req, fp, code, msg, headers, abs_url)
+
+
+def _unique_photo_name(prefix: str, ext: str) -> str:
+    return f"{prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}{ext}"
 
 
 class MediaManager:
@@ -27,23 +90,26 @@ class MediaManager:
     def sync_disk_real_photos(self) -> None:
         """把用户直接拖进 photos/real 文件夹的图片也自动纳入目录表。"""
         self.real_dir.mkdir(parents=True, exist_ok=True)
-        known = {x["path"] for x in self.store.list_real_catalog()}
+        known = {str(Path(x["path"]).resolve()) for x in self.store.list_real_catalog(include_missing=True)}
         for p in self.real_dir.iterdir():
-            if p.is_file() and p.suffix.lower() in IMG_EXTS and str(p) not in known:
+            if p.is_file() and p.suffix.lower() in IMG_EXTS and str(p.resolve()) not in known:
                 stem = p.stem
                 cat = "scenery" if any(w in stem for w in ("景", "云", "街", "路", "夜", "雨", "天")) else "food"
-                self.store.register_real_photo(str(p), p.name, cat, stem, "any")
+                self.store.register_real_photo(str(p.resolve()), p.name, cat, stem, "any")
 
     def save_uploaded_photo(self, filename: str, b64_data: str, category: str, caption: str, time_fit: str = "any") -> dict:
         self.real_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = re.sub(r"[^\w\u4e00-\u9fff.\-]+", "_", Path(filename).name)
-        if not any(safe_name.lower().endswith(ext) for ext in IMG_EXTS):
-            safe_name += ".jpg"
-        dst = self.real_dir / f"{int(time.time())}_{safe_name}"
-        if "," in b64_data:
-            b64_data = b64_data.split(",", 1)[1]
-        dst.write_bytes(base64.b64decode(b64_data))
-        self.store.register_real_photo(str(dst), dst.name, category, caption or Path(safe_name).stem, time_fit)
+        payload = b64_data.split(",", 1)[1] if "," in b64_data else b64_data
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except Exception as exc:
+            raise ValueError(f"图片 Base64 数据非法：{exc}") from exc
+        real_ext = _verify_image_bytes(raw)
+        stem = re.sub(r"[^\w\u4e00-\u9fff.\-]+", "_", Path(filename).stem).strip("._") or "photo"
+        safe_name = _unique_photo_name(stem[:48], real_ext)
+        dst = (self.real_dir / safe_name).resolve()
+        dst.write_bytes(raw)
+        self.store.register_real_photo(str(dst), dst.name, category, caption or stem, time_fit)
         return {"path": str(dst), "filename": dst.name}
 
     def available_catalog_for(self, wxid: str) -> list[dict]:
@@ -52,7 +118,7 @@ class MediaManager:
         cur_slot = "night" if (hr >= 19 or hr < 6) else "day"
         out = []
         for item in self.store.list_real_catalog(only_real=True):
-            if item["path"] in used:
+            if str(Path(item["path"]).resolve()) in used:
                 continue
             tf = item.get("time_fit", "any")
             if tf in ("any", cur_slot):
@@ -137,7 +203,7 @@ class MediaManager:
                     with urllib.request.urlopen(req, timeout=45) as resp:
                         sub = json.loads(resp.read().decode("utf-8"))
                     break
-                except Exception as e:
+                except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError, RuntimeError) as e:
                     last_err = str(e)
                     log.warning("生图渠道 [%s] 第 %d/2 次提交异常: %s", ch.get("name"), attempt + 1, e)
                     time.sleep(1.5)
@@ -167,7 +233,7 @@ class MediaManager:
                     )
                     with urllib.request.urlopen(treq, timeout=25) as tresp:
                         td = json.loads(tresp.read().decode("utf-8"))
-                except Exception as e:
+                except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as e:
                     log.warning("魔搭生图轮询瞬时网络抖动，继续等待原任务: %s", e)
                     continue
                 st = td.get("task_status")
@@ -187,21 +253,48 @@ class MediaManager:
 
     def _download_img(self, url_or_b64: str, category: str) -> Path | None:
         PHOTOS_GEN.mkdir(parents=True, exist_ok=True)
-        out = PHOTOS_GEN / f"{category}_{int(time.time())}.jpg"
+        raw: bytes | None = None
         if url_or_b64.startswith("http"):
+            if not _is_safe_download_url(url_or_b64):
+                log.warning("拒绝下载非公网图片地址（SSRF 防护）：%s", url_or_b64[:120])
+                return None
+            opener = urllib.request.build_opener(_SafeRedirectHandler())
             for attempt in range(3):
                 try:
-                    with urllib.request.urlopen(url_or_b64, timeout=35) as r:
-                        out.write_bytes(r.read())
-                    self.store.record_photo_generated(str(out))
-                    return out
-                except Exception as e:
+                    req = urllib.request.Request(url_or_b64, headers={"User-Agent": "Twin-RelayClient/5.0"})
+                    with opener.open(req, timeout=35) as r:
+                        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                        if ctype and not ctype.startswith("image/"):
+                            log.warning("下载图片 Content-Type 非 image/* (%s)，已拒绝", ctype)
+                            return None
+                        data = r.read(MAX_PHOTO_BYTES + 1)
+                        if len(data) > MAX_PHOTO_BYTES:
+                            log.warning("下载图片超过 %dMB 上限，已拒绝", MAX_PHOTO_BYTES // (1024 * 1024))
+                            return None
+                        raw = data
+                    break
+                except Exception as e:  # noqa: BLE001
                     log.warning("下载生成图片第 %d/3 次异常: %s", attempt + 1, e)
                     time.sleep(2)
+            if raw is None:
+                return None
+        else:
+            payload = url_or_b64.split(",", 1)[1] if "," in url_or_b64 else url_or_b64
+            try:
+                raw = base64.b64decode(payload, validate=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("解码生成图片 Base64 失败：%s", exc)
+                return None
+        try:
+            real_ext = _verify_image_bytes(raw)
+        except ValueError as exc:
+            log.warning("生成图片校验失败：%s", exc)
             return None
-        out.write_bytes(base64.b64decode(url_or_b64))
-        self.store.record_photo_generated(str(out))
-        return out
+        safe_cat = re.sub(r"[^a-zA-Z0-9_-]+", "_", category or "gen")[:20] or "gen"
+        out = PHOTOS_GEN / _unique_photo_name(safe_cat, real_ext)
+        out.write_bytes(raw)
+        self.store.record_photo_generated(str(out.resolve()))
+        return out.resolve()
 
     def resolve_photo(self, wxid: str, photo_spec: dict) -> tuple[Path | None, str]:
         """聊天中实时触发的配图决策：
@@ -268,7 +361,8 @@ class MediaManager:
         try:
             plan_obj, _, _ = llm.call_json(plan_msgs)
             specs = (plan_obj.get("items") or [])[:count]
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            log.warning("AI 生图场景规划失败，回退默认模板: %s", exc)
             specs = []
 
         while len(specs) < count:
