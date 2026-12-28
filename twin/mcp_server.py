@@ -346,6 +346,21 @@ class TwinMCPHandler:
             cold_reason = detect_sustained_coldness(msgs, int(c.get("unanswered_proactive") or 0), exemptions=exemptions, relation_type=rel)
             invite_hit = detect_invite_meet_relation(recent_in, exemptions=exemptions, relation_type=rel)
 
+            all_contacts_light = self.store.list_contacts_light()
+            name_map = {str(x["wxid"]): str(x.get("label") or x["wxid"]) for x in all_contacts_light}
+            do_not_leak_walls = [
+                {
+                    "other_wxid": str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"]),
+                    "other_label": name_map.get(
+                        str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"]),
+                        str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"]),
+                    ),
+                    "note": str(r.get("note") or ""),
+                }
+                for r in self.store.list_person_relations(wxid)
+                if r.get("do_not_leak")
+            ]
+
             raw_ctx = {
                 "ok": True,
                 "zero_llm_context": True,
@@ -371,6 +386,7 @@ class TwinMCPHandler:
                     "hard_refusal_hit": hard_refusal,
                     "sustained_coldness": cold_reason,
                     "invite_meet_relation_hit": invite_hit,
+                    "do_not_leak_walls": do_not_leak_walls,
                 },
                 "book_rag_passages": [
                     {"book": b["book"], "section": b["section"], "content": b["content"], "score": b["score"]}
@@ -525,7 +541,12 @@ class TwinMCPHandler:
                 last_my = thread_msgs[-1].get("content") or ""
                 if text_redundancy(txt, last_my) >= 0.35:
                     return {"ok": False, "error": "与上一条我方发言高度重复，已拦截（避免话痨复读）"}
-            leak = check_cross_contact_leak([txt], wxid, self.store.list_contacts_light())
+            leak = check_cross_contact_leak(
+                [txt],
+                wxid,
+                self.store.list_contacts_light(),
+                person_relations=self.store.list_person_relations(wxid),
+            )
             if leak:
                 return {"ok": False, "error": f"防串线硬拦截：{leak}"}
 

@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 from twin.config import DATA
 from twin.llm import PROVIDER_PRESETS, fetch_remote_models, normalize_base_url
 from twin.media_adapters import get_media_adapters_status
+from twin.privacy import to_bool
 from twin.social_os import (
     apply_drop,
     build_overview,
@@ -54,17 +55,36 @@ CSP_HEADER = (
 
 
 def _safe_int_param(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise TypeError(f"参数 {name} 必须是整数")
     try:
         return int(val)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"参数 {name} 必须是整数") from exc
 
 
-def _require_str(body: dict[str, Any], name: str) -> str:
-    val = str(body.get(name) or "").strip()
+def _require_str(body: dict[str, Any], name: str, max_len: int = 4000) -> str:
+    raw = body.get(name)
+    if not isinstance(raw, str):
+        raise TypeError(f"缺少必填参数 {name} 或类型非法")
+    val = raw.strip()
     if not val:
         raise ValueError(f"缺少必填参数 {name}")
+    if max_len > 0 and len(val) > max_len:
+        raise ValueError(f"参数 {name} 长度不能超过 {max_len} 字")
     return val
+
+
+def _opt_str(body: dict[str, Any], name: str, default: str = "", max_len: int = 0) -> str:
+    raw = body.get(name)
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise TypeError(f"参数 {name} 必须是字符串")
+    val = raw.strip()
+    if max_len > 0 and len(val) > max_len:
+        raise ValueError(f"参数 {name} 长度不能超过 {max_len} 字")
+    return val or default
 
 
 class PanelServer:
@@ -199,6 +219,10 @@ class PanelServer:
             def do_GET(self):
                 try:
                     self._handle_get()
+                except KeyError as exc:
+                    self._send_json({"ok": False, "error": f"缺少必填字段 {exc}"}, 400)
+                except LookupError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 404)
                 except (ValueError, TypeError) as exc:
                     self._send_json({"ok": False, "error": str(exc)}, 400)
                 except Exception:
@@ -227,7 +251,7 @@ class PanelServer:
                         "root_dir": root_dir,
                         "python_exe": py_exe,
                         "kb_backend": eng.kb.backend,
-                        "version": "7.0.0",
+                        "version": "7.2.0",
                     })
 
                 if parsed.path.startswith("/api/") and not self._token_ok():
@@ -361,10 +385,14 @@ class PanelServer:
                     self._handle_post()
                 except OverflowError as exc:
                     self._send_json({"ok": False, "error": str(exc)}, 413)
-                except (ValueError, TypeError) as exc:
-                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                except FileExistsError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 409)
                 except KeyError as exc:
                     self._send_json({"ok": False, "error": f"缺少必填字段 {exc}"}, 400)
+                except LookupError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 404)
+                except (ValueError, TypeError) as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
                 except Exception:
                     log.exception("POST %s 未捕获异常", self.path)
                     self._send_json({"ok": False, "error": "服务端内部错误"}, 500)
@@ -396,7 +424,7 @@ class PanelServer:
                     return
 
                 if p == "/api/master_switch":
-                    want_on = bool(body.get("enabled"))
+                    want_on = to_bool(body.get("enabled"), False)
                     if want_on:
                         ready, rd = eng.check_ready_to_chat()
                         if not ready:
@@ -409,7 +437,7 @@ class PanelServer:
                     return self._send_json({"ok": True, "auto_enabled": eng.store.auto_enabled, "mode": eng.store.mode})
 
                 if p == "/api/exit_policy":
-                    eng.store.set_kv("exit_on_window_close", "1" if body.get("exit_on_close") else "0")
+                    eng.store.set_kv("exit_on_window_close", "1" if to_bool(body.get("exit_on_close"), False) else "0")
                     panel_self._closing_deadline = 0.0
                     return self._send_json({"ok": True})
 
@@ -544,7 +572,7 @@ class PanelServer:
 
                 if p == "/api/contact/purge":
                     wxid = _require_str(body, "wxid")
-                    res = eng.purge_contact(wxid, purge_timeline_refs=bool(body.get("purge_timeline_refs", False)))
+                    res = eng.purge_contact(wxid, purge_timeline_refs=to_bool(body.get("purge_timeline_refs"), False))
                     return self._send_json(res, 409 if res.get("code") == "busy" else 200)
 
                 if p == "/api/contact/open_loop/save":
@@ -598,7 +626,7 @@ class PanelServer:
                     fn = str(body.get("filename") or "custom_book.md")
                     content = str(body.get("content") or "")
                     raw_b64 = str(body.get("b64") or "")
-                    distill = bool(body.get("distill", False))
+                    distill = to_bool(body.get("distill"), False)
                     try:
                         res = eng.kb.ingest_book_text(
                             fn, content=content, raw_b64=raw_b64, llm=eng.llm if distill else None, distill=distill
@@ -644,10 +672,16 @@ class PanelServer:
                     al = eng.store.get_alert(aid)
                     if not al or not txt:
                         return self._send_json({"ok": False, "error": "提醒不存在或内容为空"}, 400)
-                    res = eng.confirm_send_text(al["wxid"], txt)
+                    res = eng.confirm_send_text(
+                        al["wxid"],
+                        txt,
+                        allow_leak_override=to_bool(body.get("allow_leak_override"), False),
+                        record_draft_edit=False,
+                    )
                     if res.get("ok"):
                         eng.store.resolve_alert(aid, f"本人确认发送：{txt}", mark_intervened=True)
-                    return self._send_json(res, 409 if res.get("code") == "busy" else 200)
+                    code = 200 if res.get("ok") else (409 if res.get("code") in ("busy", "cross_contact_leak") else 400)
+                    return self._send_json(res, code)
 
                 if p == "/api/alert/dismiss":
                     eng.store.resolve_alert(_safe_int_param(body["alert_id"], "alert_id"), "本人已知悉并自行处理", mark_intervened=True)
@@ -658,9 +692,9 @@ class PanelServer:
                     return self._send_json(
                         eng.undo_alert_false_positive(
                             aid,
-                            add_exemption=bool(body.get("add_exemption", True)),
+                            add_exemption=to_bool(body.get("add_exemption"), True),
                             phrase=str(body.get("phrase") or ""),
-                            resume=bool(body.get("resume", True)),
+                            resume=to_bool(body.get("resume"), True),
                         )
                     )
 
@@ -670,28 +704,33 @@ class PanelServer:
                             _require_str(body, "wxid"),
                             str(body.get("kind") or "reply"),
                             instruction=str(body.get("instruction") or ""),
-                            regenerate=bool(body.get("regenerate", False)),
+                            regenerate=to_bool(body.get("regenerate"), False),
                         )
                     )
 
                 if p == "/api/draft/send":
                     wxid = _require_str(body, "wxid")
+                    is_proactive_val = (
+                        to_bool(body.get("is_proactive"), False)
+                        if ("is_proactive" in body and body.get("is_proactive") is not None)
+                        else None
+                    )
                     res = eng.confirm_send_text(
                         wxid,
                         str(body.get("text") or ""),
                         photo_path=str(body.get("photo_path") or ""),
-                        is_proactive=body.get("is_proactive") if "is_proactive" in body else None,
+                        is_proactive=is_proactive_val,
                         expected_draft_id=str(body.get("draft_id") or ""),
                         expected_last_seq=_safe_int_param(body["expected_last_seq"], "expected_last_seq") if body.get("expected_last_seq") is not None else None,
-                        allow_stale=bool(body.get("allow_stale", False)),
-                        allow_leak_override=bool(body.get("allow_leak_override", False)),
+                        allow_stale=to_bool(body.get("allow_stale"), False),
+                        allow_leak_override=to_bool(body.get("allow_leak_override"), False),
                     )
-                    code = 200 if res.get("ok") else (409 if res.get("code") in ("busy", "stale_draft", "stale_thread") else 400)
+                    code = 200 if res.get("ok") else (409 if res.get("code") in ("busy", "stale_draft", "stale_thread", "cross_contact_leak") else 400)
                     return self._send_json(res, code)
 
                 if p == "/api/draft/dismiss":
                     return self._send_json(
-                        eng.dismiss_draft(_require_str(body, "wxid"), clear_pending=bool(body.get("clear_pending", False)))
+                        eng.dismiss_draft(_require_str(body, "wxid"), clear_pending=to_bool(body.get("clear_pending"), False))
                     )
 
                 if p == "/api/contact/backfill_facts":
@@ -699,7 +738,7 @@ class PanelServer:
 
                 if p == "/api/takeover":
                     wxid = _require_str(body, "wxid")
-                    if body.get("takeover"):
+                    if to_bool(body.get("takeover"), False):
                         eng.store.set_takeover(wxid, 24.0, "你在控制台点击了「我来接管」")
                     else:
                         eng.store.mark_stopped(wxid, False)
@@ -779,7 +818,7 @@ class PanelServer:
                     cur = eng.store.get_llm_provider(pid)
                     if not cur:
                         return self._send_json({"ok": False, "error": "渠道不存在"}, 404)
-                    cur["enabled"] = bool(body.get("enabled"))
+                    cur["enabled"] = to_bool(body.get("enabled"), False)
                     saved = eng.store.save_llm_provider(cur)
                     probe_res = None
                     if saved["enabled"] and saved.get("status") == "untested":
@@ -845,10 +884,10 @@ class PanelServer:
                         ingest_drop(
                             eng.store,
                             eng.llm,
-                            _require_str(body, "raw_text"),
-                            wxid=str(body.get("wxid") or "").strip(),
-                            source_scene=str(body.get("source_scene") or "").strip(),
-                            use_llm=bool(body.get("use_llm", True)),
+                            _require_str(body, "raw_text", max_len=4000),
+                            wxid=_opt_str(body, "wxid", max_len=128),
+                            source_scene=_opt_str(body, "source_scene", max_len=32),
+                            use_llm=to_bool(body.get("use_llm"), True),
                         )
                     )
 
@@ -857,12 +896,13 @@ class PanelServer:
                         apply_drop(
                             eng.store,
                             _safe_int_param(body.get("id"), "id"),
-                            target_wxid=str(body.get("target_wxid") or "").strip(),
-                            apply_facts=bool(body.get("apply_facts", True)),
-                            apply_loops=bool(body.get("apply_loops", True)),
-                            apply_relations=bool(body.get("apply_relations", True)),
-                            save_as_ammo=bool(body.get("save_as_ammo", False)),
-                            ammo_vibe=str(body.get("ammo_vibe") or "casual").strip(),
+                            target_wxid=_opt_str(body, "target_wxid", max_len=128),
+                            unbind_contact=to_bool(body.get("unbind_contact"), False),
+                            apply_facts=to_bool(body.get("apply_facts"), True),
+                            apply_loops=to_bool(body.get("apply_loops"), True),
+                            apply_relations=to_bool(body.get("apply_relations"), True),
+                            save_as_ammo=to_bool(body.get("save_as_ammo"), False),
+                            ammo_vibe=_opt_str(body, "ammo_vibe", default="casual", max_len=32),
                         )
                     )
 
@@ -873,24 +913,28 @@ class PanelServer:
                     return self._send_json({"ok": True, "drop": drop})
 
                 if p == "/api/social_os/ammo/save":
-                    url = str(body.get("url") or "").strip()
-                    plat = str(body.get("source_platform") or "").strip()
+                    url = _opt_str(body, "url", max_len=1000)
+                    plat = _opt_str(body, "source_platform", max_len=32)
                     if not plat or plat == "auto":
                         plat = detect_platform_from_url(url) if url else "note"
                     raw_tags = body.get("tags")
                     if isinstance(raw_tags, str):
-                        tags = [x.strip() for x in raw_tags.replace("，", ",").split(",") if x.strip()]
+                        tags = [x.strip() for x in raw_tags.replace("，", ",").split(",") if x.strip()][:20]
                     elif isinstance(raw_tags, list):
-                        tags = [str(x).strip() for x in raw_tags if str(x).strip()]
+                        tags = [
+                            str(x).strip()
+                            for x in raw_tags
+                            if isinstance(x, (str, int, float)) and not isinstance(x, bool) and str(x).strip()
+                        ][:20]
                     else:
                         tags = []
                     item = eng.store.add_ammo_item(
-                        title=_require_str(body, "title"),
+                        title=_require_str(body, "title", max_len=160),
                         url=url,
                         source_platform=plat,
-                        summary=str(body.get("summary") or "").strip(),
+                        summary=_opt_str(body, "summary", max_len=600),
                         tags=tags,
-                        vibe=str(body.get("vibe") or "casual").strip(),
+                        vibe=_opt_str(body, "vibe", default="casual", max_len=32),
                     )
                     return self._send_json({"ok": True, "item": item})
 
@@ -899,21 +943,31 @@ class PanelServer:
                     return self._send_json({"ok": ok})
 
                 if p == "/api/social_os/ammo/use":
+                    wxid = _require_str(body, "wxid", max_len=128)
+                    if not eng.store.get_contact(wxid):
+                        raise LookupError(f"联系人不存在：{wxid}")
                     return self._send_json(
                         eng.store.mark_ammo_used(
                             _safe_int_param(body.get("id"), "id"),
-                            _require_str(body, "wxid"),
-                            caption=str(body.get("caption") or "").strip(),
+                            wxid,
+                            caption=_opt_str(body, "caption", max_len=400),
                         )
                     )
 
                 if p == "/api/social_os/relation/save":
+                    src_wxid = _require_str(body, "src_wxid", max_len=128)
+                    dst_wxid = _require_str(body, "dst_wxid", max_len=128)
+                    if not eng.store.get_contact(src_wxid):
+                        raise LookupError(f"联系人不存在：{src_wxid}")
+                    if not eng.store.get_contact(dst_wxid):
+                        raise LookupError(f"联系人不存在：{dst_wxid}")
                     rel = eng.store.save_person_relation(
-                        src_wxid=_require_str(body, "src_wxid"),
-                        dst_wxid=_require_str(body, "dst_wxid"),
-                        relation_kind=str(body.get("relation_kind") or "mutual_friend").strip(),
-                        note=str(body.get("note") or "").strip(),
-                        do_not_leak=bool(body.get("do_not_leak", False)),
+                        src_wxid=src_wxid,
+                        dst_wxid=dst_wxid,
+                        relation_kind=_opt_str(body, "relation_kind", default="mutual_friend", max_len=32),
+                        note=_opt_str(body, "note", max_len=300),
+                        do_not_leak=to_bool(body.get("do_not_leak"), False),
+                        overwrite=to_bool(body.get("overwrite"), False),
                     )
                     return self._send_json({"ok": True, "relation": rel})
 
@@ -926,28 +980,41 @@ class PanelServer:
                         generate_tone_variants(
                             eng.store,
                             eng.llm,
-                            _require_str(body, "wxid"),
-                            _require_str(body, "message"),
+                            _require_str(body, "wxid", max_len=128),
+                            _require_str(body, "message", max_len=1000),
                         )
                     )
 
                 if p == "/api/social_os/tone/record_edit":
+                    wxid = _require_str(body, "wxid", max_len=128)
+                    if not eng.store.get_contact(wxid):
+                        raise LookupError(f"联系人不存在：{wxid}")
                     rec = eng.store.record_tone_edit(
-                        wxid=_require_str(body, "wxid"),
-                        style_tier=str(body.get("style_tier") or "playful").strip(),
-                        original_draft=str(body.get("original_draft") or ""),
-                        final_text=_require_str(body, "final_text"),
-                        diff_summary=str(body.get("diff_summary") or ""),
+                        wxid=wxid,
+                        style_tier=_opt_str(body, "style_tier", default="playful", max_len=32),
+                        original_draft=_opt_str(body, "original_draft", max_len=500),
+                        final_text=_require_str(body, "final_text", max_len=500),
+                        diff_summary=_opt_str(body, "diff_summary", max_len=240),
                     )
                     return self._send_json({"ok": True, "edit": rec})
 
                 if p == "/api/social_os/advisor/chat":
+                    hist_raw = body.get("history")
+                    hist: list[dict[str, str]] = []
+                    if isinstance(hist_raw, list):
+                        for h in hist_raw[-20:]:
+                            if isinstance(h, dict) and isinstance(h.get("text"), str) and h["text"].strip():
+                                role = str(h.get("role") or "user").strip()
+                                if role not in ("user", "assistant"):
+                                    role = "user"
+                                hist.append({"role": role, "text": h["text"].strip()[:400]})
                     return self._send_json(
                         chat_advisor(
                             eng.store,
                             eng.llm,
-                            _require_str(body, "message"),
-                            wxid=str(body.get("wxid") or "").strip(),
+                            _require_str(body, "message", max_len=1000),
+                            wxid=_opt_str(body, "wxid", max_len=128),
+                            history=hist,
                         )
                     )
 

@@ -1,5 +1,5 @@
-import { createApiClient } from './api.js';
-import { createSocialOsSlice } from './social_os.js?v=2.1';
+import { createApiClient } from './api.js?v=2.3';
+import { createSocialOsSlice } from './social_os.js?v=2.3';
 import { fmtTime, fmtNum, playChime, pushBrowserNotification, relationLabel } from './utils.js';
 
 function twinApp() {
@@ -20,6 +20,7 @@ function twinApp() {
     _inited: false,
     _seenAlertIds: new Set(),
     _seenDraftKeys: new Set(),
+    _lastSocialOsSig: '',
     notifySound: true,
     notifyBrowser: false,
 
@@ -105,6 +106,7 @@ function twinApp() {
       metrics: { total_messages: 0, owner_interventions: 0, llm_calls: 0, avg_decisions_per_call: 0 },
       alerts: [],
       contacts: [],
+      contact_leak_walls: [],
       pending: {},
       thread: [],
       decisions: [],
@@ -337,8 +339,9 @@ function twinApp() {
         st.llm_presets = this.staticMeta.llm_presets;
         st.root_dir = this.staticMeta.root_dir;
         st.python_exe = this.staticMeta.python_exe;
-        if (targetWxid && targetWxid !== this.curWxid) {
+        if (targetWxid !== this.curWxid && (targetWxid || this.curWxid)) {
           st.thread = [];
+          st.contact_leak_walls = [];
         }
         this.state = st;
 
@@ -392,16 +395,26 @@ function twinApp() {
           };
         }
 
+        const sig = `${(st.contacts || []).length}:${(st.alerts || []).length}:${(st.drafts || []).length}`;
         if (!this.initialRouted) {
           this.initialRouted = true;
+          this._lastSocialOsSig = sig;
           if (!st.readiness.llm_ready) this.view = 'providers';
           else if (!st.readiness.persona_ready) this.view = 'persona';
           else if (!st.readiness.photos_ready) this.view = 'photos';
           else this.view = 'command';
           this.loadSocialOs(true);
+        } else if (sig !== this._lastSocialOsSig) {
+          this._lastSocialOsSig = sig;
+          if (this.view === 'command' || this.view === 'orbit') {
+            this.loadSocialOs(true);
+          }
         }
         if (st.contacts.length && (!this.curWxid || !st.contacts.some(c => c.wxid === this.curWxid))) {
           this.selectContact(this.sortedContacts[0].wxid);
+        } else if (!st.contacts.length && this.curWxid) {
+          this.curWxid = '';
+          this.state = { ...this.state, thread: [], contact_leak_walls: [] };
         }
         if (st.contacts.length && !this.rehearseWxid) this.rehearseWxid = st.contacts[0].wxid;
 
@@ -1054,7 +1067,7 @@ function twinApp() {
       this.curWxid = wxid;
       this.dirtyDossier = false;
       if (changed) {
-        this.state = { ...this.state, thread: [] };
+        this.state = { ...this.state, thread: [], contact_leak_walls: [] };
       }
       const c = this.state.contacts.find(x => x.wxid === wxid);
       if (c) {
@@ -1080,6 +1093,7 @@ function twinApp() {
         this.dirtyDossier = false;
         this.notify('专属设置已保存', 'ok');
         await this.poll(true);
+        this.loadSocialOs(true);
       } catch (e) {
         this.fail(e, '保存专属设置失败');
       }
@@ -1092,6 +1106,7 @@ function twinApp() {
         await this.poll();
         if (r.ok && r.contact) {
           this.selectContact(r.contact.wxid);
+          this.loadSocialOs(true);
           this.notify('已完成画像重分析与预期校验', 'ok');
         } else {
           this.notify(r.error || '重分析失败', 'err');
@@ -1115,8 +1130,10 @@ function twinApp() {
         const r = await this.api('/api/contact/remove', { wxid: this.curWxid });
         if (r && r.ok === false) { this.notify(r.error || '移出失败', 'err'); return; }
         this.curWxid = '';
+        this.state = { ...this.state, thread: [], contact_leak_walls: [] };
         this.notify('已移出列表', 'info');
         await this.poll();
+        this.loadSocialOs(true);
       } catch (e) {
         this.fail(e, '移出失败');
       }
@@ -1158,6 +1175,7 @@ function twinApp() {
         this.$refs.addContactModal.close();
         await this.poll();
         this.selectContact(r.contact.wxid);
+        this.loadSocialOs(true);
         this.notify('已纳入「' + r.contact.label + '」并完成建档', 'ok');
       } catch (e) {
         this.fail(e, '建档失败');
@@ -1217,7 +1235,7 @@ function twinApp() {
         this.fail(e, '生成草稿失败');
       }
     },
-    async sendDraft(wxid, allowStale = false) {
+    async sendDraft(wxid, allowStale = false, allowLeakOverride = false) {
       const d = (this.state.drafts || []).find(x => x.wxid === wxid) || {};
       const v = (this.draftTexts[wxid] || '').trim();
       const photoPath = this.draftAttachPhoto[wxid] ? (d.matched_real_photo || d.photo_path || '') : '';
@@ -1231,20 +1249,32 @@ function twinApp() {
           expected_last_seq: d.last_inbound_seq ?? null,
           is_proactive: !!d.is_proactive,
           allow_stale: allowStale,
+          allow_leak_override: allowLeakOverride,
         });
         if (r.ok === false) {
-          this.notify(r.error || '发送失败', 'err');
+          this.notify(r.error || r.message || '发送失败', 'err');
           return;
         }
         delete this.draftAttachPhoto[wxid];
         delete this.draftInstructions[wxid];
         this.notify(r.deduped ? '这条已经在会话里，没有重复发送' : ('已发送' + (r.photo_sent ? '（含图片）' : '')), 'ok');
         await this.poll(true);
+        this.loadSocialOs(true);
         this.loadFeedback();
       } catch (e) {
-        if (e && e.status === 409 && !allowStale && String(e.message).includes('新消息')) {
+        if (e && e.status === 409 && !allowLeakOverride && (e.code === 'cross_contact_leak' || String(e.message).includes('防漏嘴'))) {
+          const ok = await this.askConfirm({
+            title: '命中防漏嘴隔离红线',
+            message: (e.data && e.data.error) || e.message || '内容疑似提及隔离对象或禁忌话题，确认仍要放行发送？',
+            confirmText: '确认放行发送',
+            danger: true,
+          });
+          if (ok) return this.sendDraft(wxid, allowStale, true);
+          return;
+        }
+        if (e && e.status === 409 && !allowStale && (e.code === 'stale_thread' || String(e.message).includes('新消息'))) {
           const ok = await this.askConfirm({ title: '对方刚发了新消息', message: '会话已有更新，是否仍按当前草稿强行发送？', confirmText: '仍要发送', danger: false });
-          if (ok) return this.sendDraft(wxid, true);
+          if (ok) return this.sendDraft(wxid, true, allowLeakOverride);
           return;
         }
         this.fail(e, '发送草稿失败');
@@ -1283,15 +1313,26 @@ function twinApp() {
         this.fail(e, '补入事实失败');
       }
     },
-    async sendAlertDraft(id) {
+    async sendAlertDraft(id, allowLeakOverride = false) {
       const v = (this.alertDrafts[id] || '').trim();
       if (!v) { this.notify('请先填写要发出的内容', 'warn'); return; }
       try {
-        const r = await this.api('/api/alert/send', { alert_id: id, text: v });
-        if (r && r.ok === false) { this.notify(r.message || '发送失败', 'err'); return; }
+        const r = await this.api('/api/alert/send', { alert_id: id, text: v, allow_leak_override: allowLeakOverride });
+        if (r && r.ok === false) { this.notify(r.error || r.message || '发送失败', 'err'); return; }
         this.notify('已发出确认回复', 'ok');
         await this.poll();
+        this.loadSocialOs(true);
       } catch (e) {
+        if (e && e.status === 409 && !allowLeakOverride && (e.code === 'cross_contact_leak' || String(e.message).includes('防漏嘴'))) {
+          const ok = await this.askConfirm({
+            title: '命中防漏嘴隔离红线',
+            message: (e.data && e.data.error) || e.message || '提醒回复疑似提及隔离对象或禁忌话题，确认仍要放行发送？',
+            confirmText: '确认放行发送',
+            danger: true,
+          });
+          if (ok) return this.sendAlertDraft(id, true);
+          return;
+        }
         this.fail(e, '发送失败');
       }
     },
@@ -1446,6 +1487,7 @@ function twinApp() {
         this.newLoopForm = { event: '', due_date: '', hook: '' };
         this.notify('已添加开环跟进事件', 'ok');
         await this.poll(true);
+        this.loadSocialOs(true);
       } catch (e) {
         this.fail(e, '新增开环事件失败');
       }
@@ -1461,6 +1503,7 @@ function twinApp() {
         if (r && r.ok === false) { this.notify(r.error || '更新失败', 'err'); return; }
         this.notify(targetStatus === 'done' ? '已标记开环完成' : '已重新打开开环', 'ok');
         await this.poll(true);
+        this.loadSocialOs(true);
       } catch (e) {
         this.fail(e, '更新开环状态失败');
       }
@@ -1471,6 +1514,7 @@ function twinApp() {
         await this.api('/api/contact/open_loop/delete', { wxid: this.curWxid, id: lp.id || lp.event });
         this.notify('已删除该开环事件', 'info');
         await this.poll(true);
+        this.loadSocialOs(true);
       } catch (e) {
         this.fail(e, '删除开环失败');
       }
@@ -1493,6 +1537,7 @@ function twinApp() {
         if (r && r.ok === false) { this.notify(r.error || '撤销失败', 'err'); return; }
         this.notify('已撤销误伤并添加白名单豁免', 'ok');
         await this.poll(true);
+        this.loadSocialOs(true);
       } catch (e) {
         this.fail(e, '撤销误伤失败');
       }
@@ -1502,7 +1547,7 @@ function twinApp() {
       const c = this.activeContact;
       const ok = await this.askConfirm({
         title: '彻底清理联系人全部数据',
-        message: `将永久删除「${c ? c.label : this.curWxid}」在联系人、消息、草稿、提醒、决策、效果反馈与豁免等全部 10 张表中的记录，不可恢复！`,
+        message: `将永久删除「${c ? c.label : this.curWxid}」在联系人、消息、草稿、提醒、决策、效果反馈、豁免及 Social OS 全部表中的记录，不可恢复！`,
         confirmText: '彻底清理',
         danger: true,
       });
@@ -1511,8 +1556,10 @@ function twinApp() {
         const r = await this.api('/api/contact/purge', { wxid: this.curWxid, purge_timeline_refs: true });
         if (r && r.ok === false) { this.notify(r.error || '清理失败', 'err'); return; }
         this.curWxid = '';
+        this.state = { ...this.state, thread: [], contact_leak_walls: [] };
         this.notify('已彻底清理该联系人的全部本地记录', 'ok');
         await this.poll(true);
+        this.loadSocialOs(true);
       } catch (e) {
         this.fail(e, '清理失败');
       }

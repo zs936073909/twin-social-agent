@@ -167,6 +167,9 @@ class SocialOSMixin:
         clean_title = str(title or "").strip()[:160]
         if not clean_title:
             raise ValueError("弹药标题不能为空")
+        clean_url = str(url or "").strip()[:1000]
+        if clean_url and not clean_url.lower().startswith(("http://", "https://")):
+            raise ValueError("弹药链接仅支持 http:// 或 https:// 协议")
         plat = source_platform if source_platform in ALLOWED_AMMO_PLATFORMS else "note"
         clean_vibe = vibe if vibe in ALLOWED_AMMO_VIBES else "casual"
         clean_tags = [str(t).strip()[:24] for t in (tags or []) if str(t).strip()][:12]
@@ -179,7 +182,7 @@ class SocialOSMixin:
                        VALUES(?,?,?,?,?,?,0,?)""",
                     (
                         clean_title,
-                        str(url or "").strip()[:1000],
+                        clean_url,
                         plat,
                         str(summary or "").strip()[:600],
                         json.dumps(clean_tags, ensure_ascii=False),
@@ -214,22 +217,30 @@ class SocialOSMixin:
 
     def mark_ammo_used(self, ammo_id: int, wxid: str, caption: str = "") -> dict[str, Any]:
         now = time.time()
+        clean_wxid = str(wxid).strip()
 
         def _write() -> dict[str, Any]:
             with self._lock:
-                exists = self._conn.execute("SELECT id FROM ammo_library WHERE id=?", (int(ammo_id),)).fetchone()
-                if not exists:
-                    raise ValueError(f"弹药不存在：{ammo_id}")
-                self._conn.execute(
-                    "INSERT INTO ammo_usage(ammo_id, wxid, caption, sent_at) VALUES(?,?,?,?)",
-                    (int(ammo_id), str(wxid).strip(), str(caption or "").strip()[:500], now),
-                )
-                self._conn.execute(
-                    "UPDATE ammo_library SET used_count = used_count + 1 WHERE id=?",
-                    (int(ammo_id),),
-                )
-                self._conn.commit()
-                return {"ok": True, "ammo_id": int(ammo_id), "wxid": str(wxid).strip()}
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    exists = self._conn.execute("SELECT id FROM ammo_library WHERE id=?", (int(ammo_id),)).fetchone()
+                    if not exists:
+                        self._conn.rollback()
+                        raise LookupError(f"弹药不存在：{ammo_id}")
+                    self._conn.execute(
+                        "INSERT INTO ammo_usage(ammo_id, wxid, caption, sent_at) VALUES(?,?,?,?)",
+                        (int(ammo_id), clean_wxid, str(caption or "").strip()[:500], now),
+                    )
+                    self._conn.execute(
+                        "UPDATE ammo_library SET used_count = used_count + 1 WHERE id=?",
+                        (int(ammo_id),),
+                    )
+                    self._conn.commit()
+                    return {"ok": True, "ammo_id": int(ammo_id), "wxid": clean_wxid}
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                    raise
 
         return run_with_retry(_write)
 
@@ -247,6 +258,7 @@ class SocialOSMixin:
         relation_kind: str = "mutual_friend",
         note: str = "",
         do_not_leak: bool = False,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         src = str(src_wxid or "").strip()
         dst = str(dst_wxid or "").strip()
@@ -257,32 +269,65 @@ class SocialOSMixin:
         # 无向对称存储：统一按字典序规范化 src/dst 防止 A-B 与 B-A 重复
         if kind != "introduced_by" and src > dst:
             src, dst = dst, src
+        new_note = str(note or "").strip()[:300]
         now = time.time()
 
         def _write() -> dict[str, Any]:
             with self._lock:
-                self._conn.execute(
-                    """INSERT INTO person_relations(src_wxid, dst_wxid, relation_kind, note, do_not_leak, created_at)
-                       VALUES(?,?,?,?,?,?)
-                       ON CONFLICT(src_wxid, dst_wxid, relation_kind)
-                       DO UPDATE SET note=excluded.note, do_not_leak=excluded.do_not_leak""",
-                    (src, dst, kind, str(note or "").strip()[:300], leak_flag, now),
-                )
-                self._conn.commit()
-                row = self._conn.execute(
-                    "SELECT * FROM person_relations WHERE src_wxid=? AND dst_wxid=? AND relation_kind=?",
-                    (src, dst, kind),
-                ).fetchone()
-                assert row is not None
-                return {
-                    "id": int(row["id"]),
-                    "src_wxid": str(row["src_wxid"]),
-                    "dst_wxid": str(row["dst_wxid"]),
-                    "relation_kind": str(row["relation_kind"]),
-                    "note": str(row["note"] or ""),
-                    "do_not_leak": bool(row["do_not_leak"]),
-                    "created_at": float(row["created_at"] or 0),
-                }
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    existing = self._conn.execute(
+                        "SELECT * FROM person_relations WHERE src_wxid=? AND dst_wxid=? AND relation_kind=?",
+                        (src, dst, kind),
+                    ).fetchone()
+                    if existing is None:
+                        self._conn.execute(
+                            """INSERT INTO person_relations(src_wxid, dst_wxid, relation_kind, note, do_not_leak, created_at)
+                               VALUES(?,?,?,?,?,?)""",
+                            (src, dst, kind, new_note, leak_flag, now),
+                        )
+                    else:
+                        old_note = str(existing["note"] or "").strip()
+                        old_leak = int(existing["do_not_leak"] or 0)
+                        if overwrite:
+                            final_leak = leak_flag
+                            final_note = new_note
+                        else:
+                            # 永不静默降级已有防漏嘴红线；若已有备注且新备注不同，则累加合并防覆盖旧禁忌
+                            final_leak = max(old_leak, leak_flag)
+                            if not old_note:
+                                final_note = new_note
+                            elif not new_note or new_note in old_note:
+                                final_note = old_note
+                            elif old_note in new_note:
+                                final_note = new_note
+                            elif old_leak or leak_flag:
+                                final_note = f"{old_note}；{new_note}"[:300]
+                            else:
+                                final_note = new_note
+                        self._conn.execute(
+                            "UPDATE person_relations SET note=?, do_not_leak=? WHERE id=?",
+                            (final_note, final_leak, int(existing["id"])),
+                        )
+                    self._conn.commit()
+                    row = self._conn.execute(
+                        "SELECT * FROM person_relations WHERE src_wxid=? AND dst_wxid=? AND relation_kind=?",
+                        (src, dst, kind),
+                    ).fetchone()
+                    assert row is not None
+                    return {
+                        "id": int(row["id"]),
+                        "src_wxid": str(row["src_wxid"]),
+                        "dst_wxid": str(row["dst_wxid"]),
+                        "relation_kind": str(row["relation_kind"]),
+                        "note": str(row["note"] or ""),
+                        "do_not_leak": bool(row["do_not_leak"]),
+                        "created_at": float(row["created_at"] or 0),
+                    }
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                    raise
 
         return run_with_retry(_write)
 
@@ -329,7 +374,8 @@ class SocialOSMixin:
         final_text: str,
         diff_summary: str = "",
     ) -> dict[str, Any]:
-        tier = style_tier if style_tier in ALLOWED_STYLE_TIERS else "playful"
+        raw_tier = str(style_tier or "").strip()
+        tier = raw_tier if raw_tier in (*ALLOWED_STYLE_TIERS, "confirmed_send") else "playful"
         orig = str(original_draft or "").strip()
         final = str(final_text or "").strip()
         delta = len(final) - len(orig)
@@ -377,15 +423,48 @@ class SocialOSMixin:
                 for r in rows
             ]
 
-    def purge_social_os_for_contact(self, wxid: str) -> dict[str, int]:
-        """在 purge_contact 时一并彻底清除 Social OS v2 关联数据。"""
-        counts: dict[str, int] = {}
+    def list_recent_tone_edits_by_contacts(
+        self, wxids: list[str], limit_per_contact: int = 3
+    ) -> dict[str, list[dict[str, Any]]]:
+        """批量窗口查询每个联系人最近 N 条改写记录，消除能量账本编年史的 N+1 查询。"""
+        clean_ids = [w for w in wxids if w]
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        sql = f"""
+            SELECT * FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY created_at DESC, id DESC) AS _rn
+                FROM tone_edits
+                WHERE wxid IN ({placeholders})
+            ) WHERE _rn <= ?
+            ORDER BY wxid, created_at DESC, id DESC
+        """
         with self._lock:
-            counts["social_drops"] = self._conn.execute("DELETE FROM social_drops WHERE wxid=?", (wxid,)).rowcount
-            counts["ammo_usage"] = self._conn.execute("DELETE FROM ammo_usage WHERE wxid=?", (wxid,)).rowcount
-            counts["person_relations"] = self._conn.execute(
-                "DELETE FROM person_relations WHERE src_wxid=? OR dst_wxid=?", (wxid, wxid)
-            ).rowcount
-            counts["tone_edits"] = self._conn.execute("DELETE FROM tone_edits WHERE wxid=?", (wxid,)).rowcount
-            self._conn.commit()
+            rows = self._conn.execute(sql, (*clean_ids, max(1, int(limit_per_contact)))).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {w: [] for w in clean_ids}
+        for r in rows:
+            wx = str(r["wxid"])
+            grouped.setdefault(wx, []).append({
+                "id": int(r["id"]),
+                "wxid": wx,
+                "style_tier": str(r["style_tier"]),
+                "original_draft": str(r["original_draft"]),
+                "final_text": str(r["final_text"]),
+                "diff_summary": str(r["diff_summary"]),
+                "len_delta": int(r["len_delta"] or 0),
+                "created_at": float(r["created_at"] or 0),
+            })
+        return grouped
+
+    def _delete_social_os_rows_unlocked(self, wxid: str) -> dict[str, int]:
+        """供 purge_contact 在同一事务锁内调用，彻底清理 Social OS v2 关联数据。"""
+        counts: dict[str, int] = {}
+        for tbl, where_sql, params in (
+            ("social_drops", "wxid=?", (wxid,)),
+            ("ammo_usage", "wxid=?", (wxid,)),
+            ("person_relations", "src_wxid=? OR dst_wxid=?", (wxid, wxid)),
+            ("tone_edits", "wxid=?", (wxid,)),
+        ):
+            cur = self._conn.execute(f"DELETE FROM {tbl} WHERE {where_sql}", params)
+            counts[tbl] = max(0, int(cur.rowcount or 0))
         return counts

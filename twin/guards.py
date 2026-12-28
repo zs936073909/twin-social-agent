@@ -126,14 +126,84 @@ def detect_invite_meet_relation(
     return m.group(0) if m else None
 
 
-def check_cross_contact_leak(replies: list[str], current_wxid: str, all_contacts: list[dict]) -> str | None:
-    joined = "\n".join(replies)
+_LEAK_TOPIC_RE = re.compile(
+    r"(?:千万别(?:告诉|提|说|聊)|不要(?:告诉|提|说|聊)|别在[^，。！？；,\n]{1,10}面前(?:提|说|聊)|"
+    r"别让[^，。！？；,\n]{1,10}知道|别(?:告诉|提|说|聊|漏嘴)|保密|禁忌)[:：\s]*"
+    r"([^。！？；\n]{2,40})"
+)
+_LEAK_LEAD_FILLER_RE = re.compile(
+    r"^(?:关于|有关|把|她|他|TA|ta|我|咱们|我们|人家|对方|也|还|最近|一直|还在|正在|准备|打算|想要|想|在|要去|要去|去)+"
+)
+_LEAK_TAIL_PARTICLE_RE = re.compile(r"(?:的事情|的事|这事|那事|消息|情况|了|啊|呢|吧|吗|呀)+$")
+_LEAK_TOPIC_STOP = frozenset({"这个", "那个", "事情", "这件事", "那件事", "消息", "内容", "秘密", "隐私", "一下", "什么", "别人"})
+
+
+def _extract_leak_topics(note: str, strip_names: tuple[str, ...] = ()) -> list[str]:
+    out: list[str] = []
+    for m in _LEAK_TOPIC_RE.finditer(str(note or "")):
+        raw_chunk = m.group(1).strip()
+        for seg in re.split(r"[、/,，]|以及", raw_chunk):
+            topic = seg.strip()
+            for nm in strip_names:
+                if nm and len(nm) >= 2 and topic.startswith(nm):
+                    topic = topic[len(nm) :].strip()
+            prev = ""
+            while topic and topic != prev:
+                prev = topic
+                topic = _LEAK_LEAD_FILLER_RE.sub("", topic).strip()
+                topic = _LEAK_TAIL_PARTICLE_RE.sub("", topic).strip()
+            if len(topic) >= 2 and topic not in _LEAK_TOPIC_STOP and topic not in out:
+                out.append(topic[:20])
+    return out
+
+
+def check_cross_contact_leak(
+    replies: list[str],
+    current_wxid: str,
+    all_contacts: list[dict],
+    person_relations: list[dict[str, Any]] | None = None,
+) -> str | None:
+    joined = "\n".join(str(r or "") for r in replies)
+    if not joined.strip():
+        return None
+    joined_cf = joined.casefold()
+
+    contact_map = {str(c.get("wxid") or ""): c for c in all_contacts}
+
+    # 1. 最高优先级：检查该联系人已设置的 1-hop 防漏嘴隔离墙（人名 + 明确禁忌话题）
+    for rel in person_relations or []:
+        if not rel.get("do_not_leak"):
+            continue
+        src = str(rel.get("src_wxid") or "")
+        dst = str(rel.get("dst_wxid") or "")
+        if current_wxid not in (src, dst):
+            continue
+        other_wxid = dst if src == current_wxid else src
+        other = contact_map.get(other_wxid) or {}
+        cur_c = contact_map.get(current_wxid) or {}
+        other_label = str(other.get("label") or other.get("nickname") or other_wxid).strip()
+        note = str(rel.get("note") or "").strip()
+        peer_tokens = tuple(
+            str(tok).strip()
+            for tok in (other.get("label", ""), other.get("nickname", ""), cur_c.get("label", ""), cur_c.get("nickname", ""))
+            if str(tok or "").strip()
+        )
+        for token in (other.get("label", ""), other.get("nickname", "")):
+            tok = str(token or "").strip()
+            if len(tok) >= 2 and tok.casefold() in joined_cf:
+                extra = f"（备注：{note[:40]}）" if note else ""
+                return f"防漏嘴红线拦截：严禁提及隔离对象「{tok}」{extra}"
+        for topic in _extract_leak_topics(note, strip_names=peer_tokens):
+            if topic.casefold() in joined_cf:
+                return f"防漏嘴红线拦截：命中与「{other_label}」相关的禁忌话题「{topic}」"
+
+    # 2. 通用跨联系人防串线检测
     for c in all_contacts:
         if c["wxid"] == current_wxid:
             continue
         for token in (c.get("label", ""), c.get("nickname", "")):
             token = str(token or "").strip()
-            if len(token) >= 2 and token in joined:
+            if len(token) >= 2 and token.casefold() in joined_cf:
                 return f"疑似串线：回复中出现了其他联系人名称「{token}」"
     return None
 

@@ -292,7 +292,7 @@ class OpenLoop:
         elif self.done and self.status == "open":
             self.status = "done"
         self.done = self.status != "open"
-        if self.source not in ("auto", "manual", "mcp"):
+        if self.source not in ("auto", "manual", "mcp", "drop_box"):
             self.source = "auto"
         if not self.done:
             self.done_at = 0.0

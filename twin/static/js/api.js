@@ -31,12 +31,13 @@ export function createApiClient(getToken) {
 
     if (!r.ok) {
       let detail = '';
+      let parsed = null;
       try {
         const t = await r.text();
         if (t) {
           try {
-            const j = JSON.parse(t);
-            detail = j.error || j.message || '';
+            parsed = JSON.parse(t);
+            detail = parsed.error || parsed.message || '';
           } catch (_) {
             detail = t.slice(0, 180);
           }
@@ -47,6 +48,8 @@ export function createApiClient(getToken) {
       }
       const err = new Error('HTTP ' + r.status + (detail ? ' · ' + detail : ''));
       err.status = r.status;
+      err.code = (parsed && parsed.code) || '';
+      err.data = parsed;
       throw err;
     }
 

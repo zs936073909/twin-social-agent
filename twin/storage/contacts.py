@@ -182,32 +182,32 @@ class ContactsMixin:
 
         def _write() -> None:
             with self._lock:
-                for tbl, col in (
-                    ("contacts", "wxid"),
-                    ("messages", "wxid"),
-                    ("decisions", "target_wxid"),
-                    ("alerts", "wxid"),
-                    ("photo_usage", "wxid"),
-                    ("pending_batches", "wxid"),
-                    ("drafts", "wxid"),
-                    ("send_leases", "wxid"),
-                    ("guard_exemptions", "wxid"),
-                    ("turn_outcomes", "wxid"),
-                ):
-                    cur = self._conn.execute(f"DELETE FROM {tbl} WHERE {col}=?", (wxid,))
-                    counts[tbl] = max(0, int(cur.rowcount or 0))
-                if purge_timeline_refs:
-                    cur = self._conn.execute("DELETE FROM daily_timeline WHERE source_wxid=?", (wxid,))
-                    counts["daily_timeline"] = max(0, int(cur.rowcount or 0))
-                for tbl, where_sql, params in (
-                    ("social_drops", "wxid=?", (wxid,)),
-                    ("ammo_usage", "wxid=?", (wxid,)),
-                    ("person_relations", "src_wxid=? OR dst_wxid=?", (wxid, wxid)),
-                    ("tone_edits", "wxid=?", (wxid,)),
-                ):
-                    cur = self._conn.execute(f"DELETE FROM {tbl} WHERE {where_sql}", params)
-                    counts[tbl] = max(0, int(cur.rowcount or 0))
-                self._conn.commit()
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for tbl, col in (
+                        ("contacts", "wxid"),
+                        ("messages", "wxid"),
+                        ("decisions", "target_wxid"),
+                        ("alerts", "wxid"),
+                        ("photo_usage", "wxid"),
+                        ("pending_batches", "wxid"),
+                        ("drafts", "wxid"),
+                        ("send_leases", "wxid"),
+                        ("guard_exemptions", "wxid"),
+                        ("turn_outcomes", "wxid"),
+                    ):
+                        cur = self._conn.execute(f"DELETE FROM {tbl} WHERE {col}=?", (wxid,))
+                        counts[tbl] = max(0, int(cur.rowcount or 0))
+                    if purge_timeline_refs:
+                        cur = self._conn.execute("DELETE FROM daily_timeline WHERE source_wxid=?", (wxid,))
+                        counts["daily_timeline"] = max(0, int(cur.rowcount or 0))
+                    if hasattr(self, "_delete_social_os_rows_unlocked"):
+                        counts.update(self._delete_social_os_rows_unlocked(wxid))
+                    self._conn.commit()
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                    raise
 
         run_with_retry(_write)
         return counts

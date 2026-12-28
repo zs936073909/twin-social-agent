@@ -135,6 +135,27 @@ def _to_bool(val: Any, default: bool) -> bool:
     return default
 
 
+_UNTRUSTED_TAG_RE = re.compile(r"</?untrusted_data\b[^>]*>", re.IGNORECASE)
+
+
+def to_bool(val: Any, default: bool = False) -> bool:
+    """严格布尔解析：避免 Python bool('false') / bool('0') 返回 True。"""
+    return _to_bool(val, default)
+
+
+def sanitize_prompt_line(text: Any, max_len: int = 160) -> str:
+    """压缩换行并中和 untrusted_data 伪造标签，防止持久化提示词注入。"""
+    s = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
+    s = _UNTRUSTED_TAG_RE.sub(lambda m: m.group(0).replace("<", "＜").replace(">", "＞"), s)
+    return s[:max_len]
+
+
+def wrap_untrusted(text: Any) -> str:
+    """安全包裹不可信数据块：转义内部 </untrusted_data> 标签防止定界符逃逸。"""
+    safe = _UNTRUSTED_TAG_RE.sub(lambda m: m.group(0).replace("<", "＜").replace(">", "＞"), str(text or ""))
+    return f"<untrusted_data>\n{safe}\n</untrusted_data>"
+
+
 def normalize_privacy_config(config: Mapping[str, Any] | None = None) -> dict[str, bool]:
     """合并并布尔规范化脱敏配置，缺省键回退到 DEFAULT_PRIVACY_CONFIG。"""
     out = dict(DEFAULT_PRIVACY_CONFIG)

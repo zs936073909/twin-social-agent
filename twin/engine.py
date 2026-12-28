@@ -139,6 +139,19 @@ class TwinEngine:
         real_catalog = self.store.list_real_catalog()
         _, readiness = self.check_ready_to_chat(photos=real_catalog)
         today_str = time.strftime("%Y-%m-%d")
+        contact_leak_walls: list[dict[str, Any]] = []
+        if wxid:
+            name_map = {str(c["wxid"]): str(c.get("label") or c["wxid"]) for c in contacts}
+            for r in self.store.list_person_relations(wxid):
+                if not r.get("do_not_leak"):
+                    continue
+                other_id = str(r["dst_wxid"]) if str(r["src_wxid"]) == wxid else str(r["src_wxid"])
+                contact_leak_walls.append({
+                    "id": r["id"],
+                    "other_wxid": other_id,
+                    "other_label": name_map.get(other_id, other_id),
+                    "note": r.get("note", ""),
+                })
         return {
             "now": now,
             "self_nickname": getattr(self.transport, "self_nickname", ""),
@@ -152,6 +165,7 @@ class TwinEngine:
             "metrics": self.store.get_metrics(),
             "alerts": self.store.list_alerts("open"),
             "contacts": contacts,
+            "contact_leak_walls": contact_leak_walls,
             "global_strategy": self.store.get_global_strategy_report(),
             "live_tuning": self.store.get_live_tuning(),
             "pending": self.pending_summary(),
@@ -794,6 +808,7 @@ class TwinEngine:
         expected_last_seq: int | None = None,
         allow_stale: bool = False,
         allow_leak_override: bool = False,
+        record_draft_edit: bool = True,
     ) -> dict[str, Any]:
         """本人确认后发送文本及可选白名单真图；持双锁防并发重发并补写审计/配额/效果反馈。"""
         c = self.store.get_contact(wxid)
@@ -807,6 +822,7 @@ class TwinEngine:
             if wxid in self._inflight:
                 return {"ok": False, "code": "busy", "error": "该联系人正在发送中，请勿重复点击"}
             self._inflight.add(wxid)
+            draft = dict(self.drafts[wxid]) if wxid in self.drafts else None
 
         lease = self.store.try_acquire_send_lease(wxid, ttl_s=30.0)
         if lease is None:
@@ -815,7 +831,6 @@ class TwinEngine:
             return {"ok": False, "code": "busy", "error": "另一进程正在向该联系人发送消息，已拦截防重发"}
 
         try:
-            draft = self.drafts.get(wxid)
             if expected_draft_id and draft and draft.get("draft_id") and draft["draft_id"] != expected_draft_id:
                 return {"ok": False, "code": "stale_draft", "error": "草稿已更新，请刷新后重新确认发送"}
 
@@ -826,7 +841,12 @@ class TwinEngine:
                     return {"ok": False, "code": "stale_thread", "error": "对方刚发来了新消息，建议先刷新草稿后再发送"}
 
             if text and not allow_leak_override:
-                leak = check_cross_contact_leak([text], wxid, self.store.list_contacts_light())
+                leak = check_cross_contact_leak(
+                    [text],
+                    wxid,
+                    self.store.list_contacts_light(),
+                    person_relations=self.store.list_person_relations(wxid),
+                )
                 if leak:
                     return {"ok": False, "code": "cross_contact_leak", "error": leak}
 
@@ -899,6 +919,18 @@ class TwinEngine:
             )
             if effective_pro:
                 self.store.bump_unanswered_proactive(wxid)
+            orig_draft_txt = str((draft or {}).get("text") or "").strip()
+            if record_draft_edit and orig_draft_txt and text and text != orig_draft_txt:
+                try:
+                    self.store.record_tone_edit(
+                        wxid=wxid,
+                        style_tier="confirmed_send",
+                        original_draft=orig_draft_txt,
+                        final_text=text,
+                        diff_summary="确认发送前本人微调",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("自动记录草稿改写偏好失败：%s", exc)
             self.store.set_takeover(wxid, 0, "")
             self.store.delete_draft(wxid)
             self.store.complete_pending_batch(wxid)
@@ -985,6 +1017,29 @@ class TwinEngine:
         today_str = time.strftime("%Y-%m-%d")
         lt = self.store.get_live_tuning()
         privacy_cfg = self.store.get_privacy_redaction_config()
+        all_contacts_light = self.store.list_contacts_light()
+        person_rels = self.store.list_person_relations(wxid)
+        name_map = {str(x["wxid"]): str(x.get("label") or x["wxid"]) for x in all_contacts_light}
+        leak_notes: list[str] = []
+        for rel_row in person_rels:
+            if not rel_row.get("do_not_leak"):
+                continue
+            other_id = str(rel_row["dst_wxid"]) if str(rel_row["src_wxid"]) == wxid else str(rel_row["src_wxid"])
+            other_name = name_map.get(other_id, other_id)
+            note_txt = str(rel_row.get("note") or "").strip()
+            leak_notes.append(f"严禁提及「{other_name}」" + (f"（{note_txt}）" if note_txt else ""))
+        tone_hints: list[str] = []
+        recent_edits = self.store.list_tone_edits(wxid, limit=8)
+        if recent_edits:
+            avg_d = sum(int(e.get("len_delta") or 0) for e in recent_edits) / len(recent_edits)
+            if avg_d <= -3:
+                tone_hints.append(f"本人常把草稿删短约 {abs(avg_d):.0f} 字，请更凝练")
+            elif avg_d >= 4:
+                tone_hints.append(f"本人常把草稿扩充约 {avg_d:.0f} 字，可多给半句细节")
+            sample_final = str(recent_edits[0].get("final_text") or "").strip()
+            if sample_final:
+                tone_hints.append(f"最近改写定稿例句：「{sample_final[:32]}」")
+
         prompt_msgs = build_turn_prompt(
             trigger_type=trigger_type,
             contact=c,
@@ -1002,6 +1057,8 @@ class TwinEngine:
             instruction=instruction,
             avoid_replies=avoid_replies,
             privacy_enabled=bool(privacy_cfg.get("enabled", True)),
+            do_not_leak_notes=leak_notes,
+            tone_learning_hints=tone_hints,
         )
 
         try:
@@ -1045,11 +1102,13 @@ class TwinEngine:
 
         plan["replies"] = replies
         decision_items = count_decisions_in_turn(plan)
+        leak_err = check_cross_contact_leak(replies, wxid, all_contacts_light, person_relations=person_rels)
 
         if dry_run:
             esc = plan["escalate"]
             esc_needed = bool(esc.get("needed"))
             esc_kind = str(esc.get("kind") or "").strip()
+            esc_reason_preview = str(esc.get("reason") or "").strip()
             post_invite_hit = pre_invite_hit or detect_invite_meet_relation(replies, exemptions=exemptions, relation_type=rel)
             if post_invite_hit and not esc_needed:
                 esc_needed = True
@@ -1057,6 +1116,10 @@ class TwinEngine:
             if rel == "dating" and (plan["zone"] == "rejected" or plan["tier"] == "paused"):
                 esc_needed = True
                 esc_kind = esc_kind or "rejected_cold"
+            if leak_err:
+                esc_needed = True
+                esc_kind = "cross_contact_leak"
+                esc_reason_preview = leak_err
             missing_q = plan["missing_fact_question"]
             photo_spec = plan["photo"]
             matched_photo = ""
@@ -1072,6 +1135,7 @@ class TwinEngine:
                 "replies": [] if (esc_needed or missing_q) else replies,
                 "draft_for_owner": plan["draft_for_owner"] or " / ".join(replies),
                 "escalate_kind": esc_kind,
+                "escalate_reason": esc_reason_preview,
                 "missing_fact_question": missing_q,
                 "photo_action": photo_spec["action"],
                 "matched_real_photo": matched_photo,
@@ -1115,11 +1179,6 @@ class TwinEngine:
                         tier=adj["tier"],
                     )
 
-        if plan["today_anchor"]:
-            hr = time.localtime().tm_hour
-            slot = "morning" if hr < 11 else ("noon" if hr < 14 else ("afternoon" if hr < 18 else "evening"))
-            self.store.add_today_anchor(today_str, slot, plan["today_anchor"], source_wxid=wxid, source="auto")
-
         draft_txt = plan["draft_for_owner"] or " / ".join(replies)
         esc = plan["escalate"]
         esc_needed = bool(esc.get("needed"))
@@ -1143,11 +1202,18 @@ class TwinEngine:
             log.info("[auto] %s 缺少事实「%s」，自动模式不向本人确认", c["label"], missing_q)
             missing_q = ""
 
-        leak_err = check_cross_contact_leak(replies, wxid, self.store.list_contacts_light())
         if leak_err:
             esc_needed = True
             esc_kind = "cross_contact_leak"
             esc_reason = leak_err
+        elif plan["today_anchor"]:
+            anchor_leak = check_cross_contact_leak(
+                [plan["today_anchor"]], wxid, all_contacts_light, person_relations=person_rels
+            )
+            if anchor_leak is None:
+                hr = time.localtime().tm_hour
+                slot = "morning" if hr < 11 else ("noon" if hr < 14 else ("afternoon" if hr < 18 else "evening"))
+                self.store.add_today_anchor(today_str, slot, plan["today_anchor"], source_wxid=wxid, source="auto")
 
         did = self.store.record_decision(
             trigger_type=trigger_type,
