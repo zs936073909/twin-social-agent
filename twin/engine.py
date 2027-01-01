@@ -131,6 +131,83 @@ class TwinEngine:
                 for k, pb in self.pending.items()
             }
 
+    def desk_snapshot(self, cur_wxid: str = "") -> dict[str, Any]:
+        """回复台快照：只带对话所需的最小字段，供 /api/desk 高频轮询。
+
+        与 state_snapshot 的差别：不读遥测/知识库/供应商等重数据，只返回
+        联系人摘要、当前联系人最近 40 条线程、当前草稿与待回计数。
+        """
+        now = time.time()
+        contacts = self.store.list_contacts()
+        items: list[dict[str, Any]] = []
+        for c in contacts:
+            wxid = str(c["wxid"])
+            tail = self.store.get_thread_messages(wxid, limit=1)
+            last = tail[-1] if tail else None
+            label = str(c.get("label") or c.get("nickname") or wxid)
+            last_text = ""
+            if last:
+                last_text = str(last.get("content") or "").strip() or f"[{last.get('msg_type') or '消息'}]"
+            items.append({
+                "wxid": wxid,
+                "label": label,
+                "nickname": str(c.get("nickname") or ""),
+                "initial": label[:1] or "?",
+                "stopped": bool(c.get("stopped")),
+                "last_text": last_text[:60],
+                "last_time": float(last.get("created_at") or 0) if last else 0.0,
+                "last_direction": str(last.get("direction") or "") if last else "",
+            })
+        items.sort(key=lambda x: float(x["last_time"] or 0), reverse=True)
+        wxid = cur_wxid or (items[0]["wxid"] if items else "")
+
+        pend = self.pending_summary()
+        for it in items:
+            p = pend.get(it["wxid"]) or {}
+            it["pending_count"] = int(p.get("count") or 0)
+
+        thread: list[dict[str, Any]] = []
+        if wxid:
+            for m in self.store.get_thread_messages(wxid, limit=40):
+                thread.append({
+                    "id": int(m.get("id") or 0),
+                    "direction": str(m.get("direction") or ""),
+                    "content": str(m.get("content") or ""),
+                    "msg_type": str(m.get("msg_type") or "文本"),
+                    "created_at": float(m.get("created_at") or 0),
+                    "is_recalled": bool(m.get("is_recalled")),
+                })
+
+        draft_raw = self.drafts.get(wxid) if wxid else None
+        draft = None
+        if draft_raw:
+            draft = {
+                "draft_id": str(draft_raw.get("draft_id") or ""),
+                "wxid": str(draft_raw.get("wxid") or wxid),
+                "text": str(draft_raw.get("text") or ""),
+                "replies": list(draft_raw.get("replies") or []),
+                "kind": str(draft_raw.get("kind") or "reply"),
+                "is_proactive": bool(draft_raw.get("is_proactive")),
+                "photo_action": str(draft_raw.get("photo_action") or "none"),
+                "instruction": str(draft_raw.get("instruction") or ""),
+                "created_at": float(draft_raw.get("created_at") or 0),
+            }
+
+        metrics = self.store.get_metrics()
+        return {
+            "now": now,
+            "mode": self.store.mode,
+            "wechat_live": bool(getattr(self.transport, "self_wxid", "")),
+            "self_nickname": str(getattr(self.transport, "self_nickname", "") or ""),
+            "inbound_total": int(metrics.get("inbound_messages") or 0),
+            "pending": pend.get(wxid) if wxid else None,
+            "contacts": items,
+            "wxid": wxid,
+            "thread": thread,
+            "draft": draft,
+            "busy": wxid in self._inflight if wxid else False,
+        }
+
     def state_snapshot(self, cur_wxid: str = "") -> dict[str, Any]:
         """构建控制台状态快照（消除 N+1 与外部偷窥 _lock）。"""
         now = time.time()

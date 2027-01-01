@@ -251,14 +251,23 @@ class PanelServer:
                         "root_dir": root_dir,
                         "python_exe": py_exe,
                         "kb_backend": eng.kb.backend,
-                        "version": "7.2.0",
+                        "version": "7.3.0",
                     })
 
                 if parsed.path.startswith("/api/") and not self._token_ok():
                     self._send_json({"ok": False, "error": "鉴权失败（缺少或无效的 X-Twin-Token）"}, 401)
                     return
 
-                if parsed.path == "/":
+                if parsed.path in ("/", "/desk"):
+                    # 默认入口：对话式回复台（只管「她说了什么 → 你想怎么回 → 确认发出」）
+                    eng.ui_ever_connected = True
+                    eng.last_ui_heartbeat = time.time()
+                    panel_self._closing_deadline = 0.0
+                    self._send_file(STATIC_DIR / "desk.html", cache="no-cache")
+                    return
+
+                if parsed.path == "/classic":
+                    # 旧版完整控制台（遥测 / 策略 / 供应商 / 相册 / 书库等），保留入口不废弃
                     eng.ui_ever_connected = True
                     eng.last_ui_heartbeat = time.time()
                     panel_self._closing_deadline = 0.0
@@ -286,6 +295,10 @@ class PanelServer:
                         return
                     self._send_file(req_p, cache="private, max-age=3600")
                     return
+
+                if parsed.path == "/api/desk":
+                    qs = parse_qs(parsed.query)
+                    return self._send_json(eng.desk_snapshot(cur_wxid=(qs.get("wxid") or [""])[0]))
 
                 if parsed.path == "/api/state":
                     eng.ui_ever_connected = True
